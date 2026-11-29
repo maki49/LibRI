@@ -9,6 +9,9 @@ void check(const std::string& scalar, T imaginary, int selected, const std::stri
 {
     RI::LRI<int, int, 1, T> lri;
     const std::vector<Label> all_labels(RI::Label::array_ab_ab.begin(), RI::Label::array_ab_ab.end());
+    const int count = static_cast<int>(all_labels.size());
+    // Summing every label requires the free indices to have matching dimensions.
+    const std::size_t auxiliary = selected == count ? 2 : 3;
     const std::map<int, std::array<double, 1>> atoms{{0, {0.0}}, {1, {0.4}}};
     const std::array<std::array<double, 1>, 1> lattice{{{{1.0}}}};
     const Cell period{{3}};
@@ -17,7 +20,14 @@ void check(const std::string& scalar, T imaginary, int selected, const std::stri
     for (const auto label : RI::Label::array_ab)
     {
         const bool coefficient = label == RI::Label::ab::a || label == RI::Label::ab::b;
-        const RI::Shape_Vector shape = coefficient ? RI::Shape_Vector{2, 2, 2} : RI::Shape_Vector{2, 2};
+        // Distinct auxiliary and orbital dimensions make a wrong packed axis visible.
+        RI::Shape_Vector shape{auxiliary, 2, 2};
+        if (!coefficient)
+        {
+            const std::string name = RI::Label_Tools::get_name(label);
+            shape = {name[1] == '0' ? auxiliary : std::size_t(2),
+                     name[3] == '0' ? auxiliary : std::size_t(2)};
+        }
         Tensors<T> tensors;
         for (int left = 0; left < 2; ++left)
             for (int right = 0; right < 2; ++right)
@@ -48,8 +58,8 @@ void check(const std::string& scalar, T imaginary, int selected, const std::stri
     if (modes.empty())
         throw std::runtime_error("Requested backend is not compiled in");
 
-    const int count = static_cast<int>(all_labels.size());
-    for (int index = 0; index <= count; ++index)
+    const int last = selected == count ? count : count - 1;
+    for (int index = 0; index <= last; ++index)
     {
         if (selected >= 0 && index != selected)
             continue;
@@ -74,6 +84,18 @@ void check(const std::string& scalar, T imaginary, int selected, const std::stri
         for (const auto& left : full)
             if (left.second.size() != 6)
                 throw std::runtime_error("CPU reference must contain all atom/cell blocks");
+
+        if (std::find(modes.begin(), modes.end(), RI::LRI_Cal_Mode::GPU) != modes.end())
+        {
+            // The no-op filter allows the GPU path to cache its batch plans.
+            lri.cal_mode = RI::LRI_Cal_Mode::GPU;
+            for (const char* phase : {"cold", "repeat"})
+            {
+                Tensors<T> actual;
+                lri.cal_loop3(labels, actual, 1.0);
+                compare(actual, full, scalar + " label=" + name + " " + phase);
+            }
+        }
 
         for (std::size_t sector_index = 0; sector_index < sectors.size(); ++sector_index)
         {
@@ -141,15 +163,21 @@ int main(int argc, char** argv)
         if (RI::MPI_Wrapper::mpi_get_size(MPI_COMM_WORLD) != 1 || provided < MPI_THREAD_MULTIPLE)
             throw std::runtime_error("This test requires one MPI rank and MPI_THREAD_MULTIPLE");
         const int selected = argc > 1 ? std::stoi(argv[1]) : -1;
+        const int count = static_cast<int>(RI::Label::array_ab_ab.size());
         const std::string backend = argc > 2 ? argv[2] : "all";
         const std::string scalar = argc > 3 ? argv[3] : "all";
-        if (selected < -1 || selected > 18 || (backend != "cpu" && backend != "gpu" && backend != "all")
+        if (selected < -1 || selected > count || (backend != "cpu" && backend != "gpu" && backend != "all")
             || (scalar != "real" && scalar != "complex" && scalar != "all"))
             throw std::runtime_error("Usage: test_lri_gpu_symmetry [-1..18] [cpu|gpu|all] [real|complex|all]");
-        if (scalar != "complex")
-            check<double>("real", 0.0, selected, backend);
-        if (scalar != "real")
-            check<std::complex<double>>("complex", {0.0, 1.0}, selected, backend);
+        const std::vector<int> selections = selected < 0
+            ? std::vector<int>{selected, count} : std::vector<int>{selected};
+        for (const int selection : selections)
+        {
+            if (scalar != "complex")
+                check<double>("real", 0.0, selection, backend);
+            if (scalar != "real")
+                check<std::complex<double>>("complex", {0.0, 1.0}, selection, backend);
+        }
     }
     catch (const std::exception& error)
     {

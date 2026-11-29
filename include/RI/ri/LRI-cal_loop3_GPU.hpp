@@ -69,8 +69,14 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 	const Data_Pack_Wrapper<TA,TC,Tdata> data_wrapper(this->data_pool, this->data_ab_name);
 	const LRI_Cal_Tools<TA,TC,Tdata> tools(this->period, this->data_pool, this->data_ab_name);
 
-	std::map<TA, std::map<TAC, Tensor<Tdata>>> Ds_a_transpose, Ds_b_transpose;
-	std::tie(Ds_a_transpose, Ds_b_transpose) = tools.cal_Ds_transpose(labels);
+	Matrix_Map Ds_a_transpose, Ds_b_transpose;
+	// Keep the transposed resident layouts, and otherwise transpose on upload.
+	const bool pack_transposes = !this->gpu_resident_options.enabled
+	                          || this->gpu_resident_options.data_names.empty();
+	if (!pack_transposes)
+		std::tie(Ds_a_transpose, Ds_b_transpose) = tools.cal_Ds_transpose(labels);
+	const Matrix_Map &packed_a_source = pack_transposes ? data_wrapper(Label::ab::a).Ds_ab : Ds_a_transpose;
+	const Matrix_Map &packed_b_source = pack_transposes ? data_wrapper(Label::ab::b).Ds_ab : Ds_b_transpose;
 
 	#ifdef __MKL_RI
 	const std::size_t mkl_threads = mkl_get_max_threads();
@@ -81,7 +87,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 	using Resident_Map = typename Resident::Block_Map;
 	std::shared_ptr<GPU_Backend::Context> call_context;
 	Resident *resident = nullptr;
-	if(!this->gpu_resident_options.enabled || this->gpu_resident_options.data_names.empty())
+	if(pack_transposes)
 		call_context.reset(new GPU_Backend::Context(this->mpi_comm));
 	else
 	{
@@ -390,6 +396,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 
 					// D_result = D_mul * D_a
 					GPU_Data::Input<TA, TAC, Tdata> rDs_a;
+					rDs_a.transpose_first_axes_on_pack(pack_transposes);
 					#pragma omp parallel
 					{
 						for(std::size_t ia01=0; ia01<list_Aa01.size(); ++ia01) // A
@@ -401,7 +408,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 							{
 								const TAC &Aa2 = list_Aa2[ia2];
 								if (this->filter_atom->filter_GPU_for22(label, Aa01, Aa2))	continue;
-								const Tensor<Tdata> &D_a = Global_Func::find(Ds_a_transpose, Aa01, Aa2);
+								const Tensor<Tdata> &D_a = Global_Func::find(packed_a_source, Aa01, Aa2);
 								if (D_a.empty())	continue;
 								for (std::size_t ib2 = 0; ib2 < list_Ab2.size(); ++ib2) // G
 								{
@@ -412,9 +419,9 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 
 									{
 										rDs_mul.insert_2nd(D_mul);
-										rDs_a.insert(Aa01, Aa2, D_a);
-										rDs_output.insert( Aa2.first, {Ab2.first, (Ab2.second - Aa2.second) % period}, {D_a.shape[2], D_mul.shape[0]});
-										dim_2.input(D_a.shape[2], D_mul.shape[0], {D_a.shape[0], D_a.shape[1]});
+										const auto &packed_a_shape = rDs_a.insert(Aa01, Aa2, D_a).shape;
+										rDs_output.insert( Aa2.first, {Ab2.first, (Ab2.second - Aa2.second) % period}, {packed_a_shape[2], D_mul.shape[0]});
+										dim_2.input(packed_a_shape[2], D_mul.shape[0], {packed_a_shape[0], packed_a_shape[1]});
 									}
 									rDs_a.insert_data(D_a);
 								} // end for Ab2
@@ -532,6 +539,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_a.defer_input_copies();
 					rDs_a0b0.defer_input_copies();
 					rDs_a.bind_resident_blocks(resident_a_transpose);
+					rDs_a.transpose_first_axes_on_pack(pack_transposes);
 					rDs_a0b0.bind_resident_blocks(resident_v);
 
 					if(!case_plan || !case_plan->second.ready)
@@ -555,16 +563,16 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 								{
 									const TAC &Aa2 = list_Aa2[ia2];
 									if (this->filter_atom->filter_GPU_for32(label, Aa01, Ab01, Aa2))	continue;
-									const Tensor<Tdata> &D_a = Global_Func::find(Ds_a_transpose, Aa01, Aa2);
+									const Tensor<Tdata> &D_a = Global_Func::find(packed_a_source, Aa01, Aa2);
 									if (D_a.empty())	continue;
 
-									rDs_a.insert(Aa01, Aa2, D_a);
+									const auto &packed_a_shape = rDs_a.insert(Aa01, Aa2, D_a).shape;
 									rDs_a0b0.insert(Aa01, Ab01, D_a0b0);
 									rDs_mul.insert_2nd(D_mul);
 									const GPU_Data::Pack &D_tmp = rDs_tmp.insert({D_mul.shape[1], D_mul.shape[2], D_a0b0.shape[0]});
-									rDs_output.insert(Aa2.first, {Ab01.first, (Ab01.second - Aa2.second) % period}, {D_a.shape[2], D_tmp.shape[0]});
+									rDs_output.insert(Aa2.first, {Ab01.first, (Ab01.second - Aa2.second) % period}, {packed_a_shape[2], D_tmp.shape[0]});
 									dim_1.input({D_mul.shape[1], D_mul.shape[2]}, D_a0b0.shape[0], D_a0b0.shape[1]);
-									dim_2.input(D_a.shape[2], D_tmp.shape[0], {D_a.shape[0], D_a.shape[1]});
+									dim_2.input(packed_a_shape[2], D_tmp.shape[0], {packed_a_shape[0], packed_a_shape[1]});
 								} // end for Ab01
 							}  // end for Aa2
 						} // end for Aa01
@@ -573,7 +581,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					}
 					else
 					{
-						const Matrix_Map &source_0 = Ds_a_transpose;
+						const Matrix_Map &source_0 = packed_a_source;
 						const Matrix_Map &source_1 = data_wrapper(Label::ab::a0b0).Ds_ab;
 						case_plan->load_second({&rDs_a,&rDs_a0b0},
 						    {&source_0,&source_1},
@@ -963,6 +971,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 
 					// D_result = D_mul * D_a * D_a1b1
 					GPU_Data::Input<TA, TAC, Tdata> rDs_a, rDs_a1b1;
+					rDs_a.transpose_first_axes_on_pack(pack_transposes);
 
 					#pragma omp parallel
 					{
@@ -983,17 +992,17 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 								{
 									const TAC &Aa2 = list_Aa2[ia2];
 									if (this->filter_atom->filter_GPU_for32(label, Aa01, Ab01, Aa2))	continue;
-									const Tensor<Tdata> &D_a = Global_Func::find(Ds_a_transpose, Aa01, Aa2);
+									const Tensor<Tdata> &D_a = Global_Func::find(packed_a_source, Aa01, Aa2);
 									if (D_a.empty())	continue;
 
 									{
-										rDs_a.insert(Aa01, Aa2, D_a);
+										const auto &packed_a_shape = rDs_a.insert(Aa01, Aa2, D_a).shape;
 										rDs_a1b1.insert(Aa01, Ab01, D_a1b1);
 										rDs_mul.insert_2nd(D_mul);
 										const GPU_Data::Pack &D_tmp = rDs_tmp.insert({D_a1b1.shape[0], D_mul.shape[0], D_mul.shape[1]});
-										rDs_output.insert(Aa2.first, {Ab01.first, (Ab01.second - Aa2.second) % period}, {D_a.shape[2], D_tmp.shape[2]});
+										rDs_output.insert(Aa2.first, {Ab01.first, (Ab01.second - Aa2.second) % period}, {packed_a_shape[2], D_tmp.shape[2]});
 										dim_1.input(D_a1b1.shape[0], {D_mul.shape[0], D_mul.shape[1]}, D_a1b1.shape[1]);
-										dim_2.input(D_a.shape[2], D_tmp.shape[2], {D_a.shape[0], D_a.shape[1]});
+										dim_2.input(packed_a_shape[2], D_tmp.shape[2], {packed_a_shape[0], packed_a_shape[1]});
 									}
 									rDs_a.insert_data(D_a);
 									rDs_a1b1.insert_data(D_a1b1);
@@ -1051,6 +1060,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_a.defer_input_copies();
 					rDs_a2b1.defer_input_copies();
 					rDs_a.bind_resident_blocks(resident_a_transpose);
+					rDs_a.transpose_first_axes_on_pack(pack_transposes);
 					GPU_Data::Mul<TA, TAC, Tdata> rDs_mul;
 					GPU_Data::Tmp<TA, TAC, Tdata> rDs_tmp;
 					GPU_Data::Output<TA, TAC, Tdata> rDs_output;
@@ -1072,7 +1082,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 							{
 								const TAC &Aa2 = list_Aa2[ia2];
 								if(this->filter_atom->filter_GPU_for21(label,Aa01,Aa2))	continue;
-								const Tensor<Tdata> &D_a = Global_Func::find(Ds_a_transpose, Aa01, Aa2);
+								const Tensor<Tdata> &D_a = Global_Func::find(packed_a_source, Aa01, Aa2);
 								if(D_a.empty())	continue;
 								for (std::size_t ib01=0; ib01<list_Ab01.size(); ++ib01)
 								{
@@ -1081,10 +1091,10 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 									const Tensor<Tdata> &D_a2b1 = tools.get_Ds_ab(Label::ab::a2b1, Aa2, Ab01);
 									if(D_a2b1.empty())	continue;
 
-									rDs_a.insert(Aa01, Aa2, D_a);
+									const auto &packed_a_shape = rDs_a.insert(Aa01, Aa2, D_a).shape;
 									rDs_a2b1.insert(Aa2.first, {Ab01.first, (Ab01.second - Aa2.second) % this->period}, D_a2b1);
-									const GPU_Data::Pack &D_mul = rDs_mul.insert_1st(Aa01, Ab01, {D_a2b1.shape[1], D_a.shape[0], D_a.shape[1]});
-									dim_0.input(D_a2b1.shape[1], {D_a.shape[0], D_a.shape[1]}, D_a2b1.shape[0]);
+									const GPU_Data::Pack &D_mul = rDs_mul.insert_1st(Aa01, Ab01, {D_a2b1.shape[1], packed_a_shape[0], packed_a_shape[1]});
+									dim_0.input(D_a2b1.shape[1], {packed_a_shape[0], packed_a_shape[1]}, D_a2b1.shape[0]);
 
 								} // end for Aa2
 							} // end for Ab01
@@ -1094,7 +1104,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					}
 					else
 					{
-						const Matrix_Map &source_0 = Ds_a_transpose;
+						const Matrix_Map &source_0 = packed_a_source;
 						const Matrix_Map &source_1 = data_wrapper(Label::ab::a2b1).Ds_ab;
 						case_plan->load_first({&rDs_a,&rDs_a2b1},
 						    {&source_0,&source_1},
@@ -1495,6 +1505,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 						list_Ab2_Db;
 
 					GPU_Data::Input<TA, TAC, Tdata> rDs_a, rDs_a2b0;
+					rDs_a.transpose_first_axes_on_pack(pack_transposes);
 					GPU_Data::Mul<TA, TAC, Tdata> rDs_mul;
 					GPU_Data::Tmp<TA, TAC, Tdata> rDs_tmp;
 					GPU_Data::Output<TA, TAC, Tdata> rDs_output;
@@ -1514,7 +1525,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 							{
 								const TAC &Aa2 = list_Aa2[ia2];
 								if(this->filter_atom->filter_GPU_for21(label,Aa01,Aa2))	continue;
-								const Tensor<Tdata> &D_a = Global_Func::find(Ds_a_transpose, Aa01, Aa2);
+								const Tensor<Tdata> &D_a = Global_Func::find(packed_a_source, Aa01, Aa2);
 								if(D_a.empty())	continue;
 								for (std::size_t ib01=0; ib01<list_Ab01.size(); ++ib01)
 								{
@@ -1524,10 +1535,10 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 									if(D_a2b0.empty())	continue;
 
 									{
-										rDs_a.insert(Aa01, Aa2, D_a);
+										const auto &packed_a_shape = rDs_a.insert(Aa01, Aa2, D_a).shape;
 										rDs_a2b0.insert(Aa2.first, {Ab01.first, (Ab01.second - Aa2.second) % this->period}, D_a2b0);
-										const GPU_Data::Pack &D_mul = rDs_mul.insert_1st(Aa01, Ab01, {D_a.shape[0], D_a.shape[1], D_a2b0.shape[1]});
-										dim_0.input({D_a.shape[0], D_a.shape[1]}, D_a2b0.shape[1], D_a.shape[2]);
+										const GPU_Data::Pack &D_mul = rDs_mul.insert_1st(Aa01, Ab01, {packed_a_shape[0], packed_a_shape[1], D_a2b0.shape[1]});
+										dim_0.input({packed_a_shape[0], packed_a_shape[1]}, D_a2b0.shape[1], packed_a_shape[2]);
 									}
 									rDs_a.insert_data(D_a);
 									rDs_a2b0.insert_data(D_a2b0);
@@ -1641,6 +1652,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_a.defer_input_copies();
 					rDs_a2b2.defer_input_copies();
 					rDs_a.bind_resident_blocks(resident_a_transpose);
+					rDs_a.transpose_first_axes_on_pack(pack_transposes);
 					GPU_Data::Mul<TA, TAC, Tdata> rDs_mul;
 					GPU_Data::Tmp<TA, TAC, Tdata> rDs_tmp;
 					GPU_Data::Output<TA, TAC, Tdata> rDs_output;
@@ -1662,7 +1674,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 							{
 								const TAC &Aa2 = list_Aa2[ia2];
 								if(this->filter_atom->filter_GPU_for21(label,Aa01,Aa2))	continue;
-								const Tensor<Tdata> &D_a = Global_Func::find(Ds_a_transpose, Aa01, Aa2);
+								const Tensor<Tdata> &D_a = Global_Func::find(packed_a_source, Aa01, Aa2);
 								if(D_a.empty())	continue;
 								for(std::size_t ib2=0; ib2<list_Ab2.size(); ++ib2)
 								{
@@ -1671,10 +1683,10 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 									const Tensor<Tdata> &D_a2b2 = tools.get_Ds_ab(Label::ab::a2b2, Aa2, Ab2);
 									if(D_a2b2.empty())	continue;
 
-									rDs_a.insert(Aa01, Aa2, D_a);
+									const auto &packed_a_shape = rDs_a.insert(Aa01, Aa2, D_a).shape;
 									rDs_a2b2.insert(Aa2.first, {Ab2.first, (Ab2.second - Aa2.second) % period}, D_a2b2);
-									rDs_mul.insert_1st(Aa01, Ab2, {D_a2b2.shape[1], D_a.shape[0], D_a.shape[1]});
-									dim_0.input(D_a2b2.shape[1], {D_a.shape[0], D_a.shape[1]}, D_a2b2.shape[0]);
+									rDs_mul.insert_1st(Aa01, Ab2, {D_a2b2.shape[1], packed_a_shape[0], packed_a_shape[1]});
+									dim_0.input(D_a2b2.shape[1], {packed_a_shape[0], packed_a_shape[1]}, D_a2b2.shape[0]);
 								} // end for Ab2
 							} // end for Aa2
 						} // end for Aa01
@@ -1683,7 +1695,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					}
 					else
 					{
-						const Matrix_Map &source_0 = Ds_a_transpose;
+						const Matrix_Map &source_0 = packed_a_source;
 						const Matrix_Map &source_1 = data_wrapper(Label::ab::a2b2).Ds_ab;
 						case_plan->load_first({&rDs_a,&rDs_a2b2},
 						    {&source_0,&source_1},
@@ -1711,6 +1723,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_b.defer_input_copies();
 					rDs_a0b0.defer_input_copies();
 					rDs_b.bind_resident_blocks(resident_b_transpose);
+					rDs_b.transpose_first_axes_on_pack(pack_transposes);
 					rDs_a0b0.bind_resident_blocks(resident_v);
 
 					if(!case_plan || !case_plan->second.ready)
@@ -1732,18 +1745,18 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 								{
 									const TAC &Ab2 = list_Ab2[ib2];
 									if (this->filter_atom->filter_GPU_for32(label, Aa01, Ab01, Ab2))	continue;
-									const Tensor<Tdata> &D_b = Global_Func::find(Ds_b_transpose, Ab01.first, TAC{Ab2.first, (Ab2.second-Ab01.second)%this->period});
+									const Tensor<Tdata> &D_b = Global_Func::find(packed_b_source, Ab01.first, TAC{Ab2.first, (Ab2.second-Ab01.second)%this->period});
 									if(D_b.empty())	continue;
 									const GPU_Data::Pack &D_mul = rDs_mul.find_2nd(Aa01, Ab2);
 									if (!D_mul.exist)	continue;
 
-									rDs_b.insert(Ab01.first, {Ab2.first, (Ab2.second - Ab01.second) % period}, D_b);
+									const auto &packed_b_shape = rDs_b.insert(Ab01.first, {Ab2.first, (Ab2.second - Ab01.second) % period}, D_b).shape;
 									rDs_a0b0.insert(Aa01, Ab01, D_a0b0);
 									rDs_mul.insert_2nd(D_mul);
 									const GPU_Data::Pack &D_tmp = rDs_tmp.insert({D_a0b0.shape[1], D_mul.shape[0], D_mul.shape[1]});
-									rDs_output.insert(Aa01, Ab01, {D_tmp.shape[2], D_b.shape[0]});
+									rDs_output.insert(Aa01, Ab01, {D_tmp.shape[2], packed_b_shape[0]});
 									dim_1.input(D_a0b0.shape[1], {D_mul.shape[0], D_mul.shape[1]}, D_a0b0.shape[0]);
-									dim_2.input(D_tmp.shape[2], D_b.shape[0], {D_b.shape[1], D_b.shape[2]});
+									dim_2.input(D_tmp.shape[2], packed_b_shape[0], {packed_b_shape[1], packed_b_shape[2]});
 								} // end for Aa01
 							} // end for Ab2
 						} // end for Ab01
@@ -1752,7 +1765,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					}
 					else
 					{
-						const Matrix_Map &source_0 = Ds_b_transpose;
+						const Matrix_Map &source_0 = packed_b_source;
 						const Matrix_Map &source_1 = data_wrapper(Label::ab::a0b0).Ds_ab;
 						case_plan->load_second({&rDs_b,&rDs_a0b0},
 						    {&source_0,&source_1},
@@ -1804,6 +1817,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 						data_wrapper(Label::ab::a2b2).index_Ds_ab[0]);
 
 					GPU_Data::Input<TA, TAC, Tdata> rDs_a, rDs_a2b2;
+					rDs_a.transpose_first_axes_on_pack(pack_transposes);
 					GPU_Data::Mul<TA, TAC, Tdata> rDs_mul;
 					GPU_Data::Tmp<TA, TAC, Tdata> rDs_tmp;
 					GPU_Data::Output<TA, TAC, Tdata> rDs_output;
@@ -1823,7 +1837,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 							{
 								const TAC &Aa2 = list_Aa2[ia2];
 								if(this->filter_atom->filter_GPU_for21(label,Aa01,Aa2))	continue;
-								const Tensor<Tdata> &D_a = Global_Func::find(Ds_a_transpose, Aa01, Aa2);
+								const Tensor<Tdata> &D_a = Global_Func::find(packed_a_source, Aa01, Aa2);
 								if(D_a.empty())	continue;
 								for(std::size_t ib2=0; ib2<list_Ab2.size(); ++ib2)
 								{
@@ -1833,10 +1847,10 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 									if(D_a2b2.empty())	continue;
 
 									{
-										rDs_a.insert(Aa01, Aa2, D_a);
+										const auto &packed_a_shape = rDs_a.insert(Aa01, Aa2, D_a).shape;
 										rDs_a2b2.insert(Aa2.first, {Ab2.first, (Ab2.second - Aa2.second) % period}, D_a2b2);
-										rDs_mul.insert_1st(Aa01, Ab2, {D_a2b2.shape[1], D_a.shape[0], D_a.shape[1]});
-										dim_0.input(D_a2b2.shape[1], {D_a.shape[0], D_a.shape[1]}, D_a2b2.shape[0]);
+										rDs_mul.insert_1st(Aa01, Ab2, {D_a2b2.shape[1], packed_a_shape[0], packed_a_shape[1]});
+										dim_0.input(D_a2b2.shape[1], {packed_a_shape[0], packed_a_shape[1]}, D_a2b2.shape[0]);
 									}
 									rDs_a.insert_data(D_a);
 									rDs_a2b2.insert_data(D_a2b2);
@@ -2000,6 +2014,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 
 					// D_result = D_mul * D_a1b0 * D_b
 					GPU_Data::Input<TA, TAC, Tdata> rDs_b, rDs_a1b0;
+					rDs_b.transpose_first_axes_on_pack(pack_transposes);
 
 					#pragma omp parallel
 					{
@@ -2018,19 +2033,19 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 								{
 									const TAC &Ab2 = list_Ab2[ib2];
 									if (this->filter_atom->filter_GPU_for32(label, Aa01, Ab01, Ab2))	continue;
-									const Tensor<Tdata> &D_b = Global_Func::find(Ds_b_transpose, Ab01.first, TAC{Ab2.first, (Ab2.second-Ab01.second)%this->period});
+									const Tensor<Tdata> &D_b = Global_Func::find(packed_b_source, Ab01.first, TAC{Ab2.first, (Ab2.second-Ab01.second)%this->period});
 									if(D_b.empty())	continue;
 									const GPU_Data::Pack &D_mul = rDs_mul.find_2nd(Aa01, Ab2);
 									if (!D_mul.exist)	continue;
 
 									{
-										rDs_b.insert(Ab01.first, {Ab2.first, (Ab2.second - Ab01.second) % period}, D_b);
+										const auto &packed_b_shape = rDs_b.insert(Ab01.first, {Ab2.first, (Ab2.second - Ab01.second) % period}, D_b).shape;
 										rDs_a1b0.insert(Aa01, Ab01, D_a1b0);
 										rDs_mul.insert_2nd(D_mul);
 										const GPU_Data::Pack &D_tmp = rDs_tmp.insert({D_a1b0.shape[1], D_mul.shape[0], D_mul.shape[1]});
-										rDs_output.insert(Aa01, Ab01, {D_tmp.shape[2], D_b.shape[0]});
+										rDs_output.insert(Aa01, Ab01, {D_tmp.shape[2], packed_b_shape[0]});
 										dim_1.input(D_a1b0.shape[1], {D_mul.shape[0], D_mul.shape[1]}, D_a1b0.shape[0]);
-										dim_2.input(D_tmp.shape[2], D_b.shape[0], {D_b.shape[1], D_b.shape[2]});
+										dim_2.input(D_tmp.shape[2], packed_b_shape[0], {packed_b_shape[1], packed_b_shape[2]});
 									}
 									rDs_b.insert_data(D_b);
 									rDs_a1b0.insert_data(D_a1b0);
@@ -2223,6 +2238,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 						data_wrapper(Label::ab::a1b2).index_Ds_ab[0]);
 
 					GPU_Data::Input<TA, TAC, Tdata> rDs_a, rDs_b, rDs_a1b2, rDs_a2b1;
+					rDs_a.transpose_first_axes_on_pack(pack_transposes);
 					GPU_Data::Mul<TA, TAC, Tdata> rDs_mul_1, rDs_mul_2;
 					GPU_Data::Output<TA, TAC, Tdata> rDs_output;
 
@@ -2289,7 +2305,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 							for(std::size_t ia2=0; ia2<list_Aa2.size(); ++ia2)
 							{
 								const TAC &Aa2 = list_Aa2[ia2];
-								const Tensor<Tdata> &D_a = Global_Func::find(Ds_a_transpose, Aa01, Aa2);
+								const Tensor<Tdata> &D_a = Global_Func::find(packed_a_source, Aa01, Aa2);
 								if(D_a.empty())	continue;
 								if(this->filter_atom->filter_GPU_for22(label,Aa01,Aa2))	continue;
 								for(std::size_t ib01=0; ib01<list_Ab01.size(); ++ib01)
@@ -2300,10 +2316,10 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 									if(D_a2b1.empty())	continue;
 
 									{
-										rDs_a.insert(Aa01, Aa2, D_a);
+										const auto &packed_a_shape = rDs_a.insert(Aa01, Aa2, D_a).shape;
 										rDs_a2b1.insert(Aa2.first, {Ab01.first, (Ab01.second - Aa2.second) % period}, D_a2b1);
-										rDs_mul_2.insert_1st(Aa01, Ab01, {D_a2b1.shape[1], D_a.shape[0], D_a.shape[1]});
-										dim_1.input(D_a2b1.shape[1], {D_a.shape[0], D_a.shape[1]}, D_a2b1.shape[0]);
+										rDs_mul_2.insert_1st(Aa01, Ab01, {D_a2b1.shape[1], packed_a_shape[0], packed_a_shape[1]});
+										dim_1.input(D_a2b1.shape[1], {packed_a_shape[0], packed_a_shape[1]}, D_a2b1.shape[0]);
 									}
 									rDs_a.insert_data(D_a);
 									rDs_a2b1.insert_data(D_a2b1);
@@ -2387,6 +2403,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 						data_wrapper(Label::ab::a0b2).index_Ds_ab[0]);
 
 					GPU_Data::Input<TA, TAC, Tdata> rDs_a, rDs_b, rDs_a0b2, rDs_a2b0;
+					rDs_a.transpose_first_axes_on_pack(pack_transposes);
 					GPU_Data::Mul<TA, TAC, Tdata> rDs_mul_1, rDs_mul_2;
 					GPU_Data::Output<TA, TAC, Tdata> rDs_output;
 
@@ -2453,7 +2470,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 							for(std::size_t ia2=0; ia2<list_Aa2.size(); ++ia2)
 							{
 								const TAC &Aa2 = list_Aa2[ia2];
-								const Tensor<Tdata> &D_a = Global_Func::find(Ds_a_transpose, Aa01, Aa2);
+								const Tensor<Tdata> &D_a = Global_Func::find(packed_a_source, Aa01, Aa2);
 								if(D_a.empty())	continue;
 								if(this->filter_atom->filter_GPU_for22(label,Aa01,Aa2))	continue;
 								for(std::size_t ib01=0; ib01<list_Ab01.size(); ++ib01)
@@ -2464,10 +2481,10 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 									if(D_a2b0.empty())	continue;
 
 									{
-										rDs_a.insert(Aa01, Aa2, D_a);
+										const auto &packed_a_shape = rDs_a.insert(Aa01, Aa2, D_a).shape;
 										rDs_a2b0.insert(Aa2.first, {Ab01.first, (Ab01.second - Aa2.second) % period}, D_a2b0);
-										rDs_mul_2.insert_1st(Aa01, Ab01, {D_a.shape[0], D_a.shape[1], D_a2b0.shape[1]});
-										dim_1.input({D_a.shape[0], D_a.shape[1]}, D_a2b0.shape[1], D_a.shape[2]);
+										rDs_mul_2.insert_1st(Aa01, Ab01, {packed_a_shape[0], packed_a_shape[1], D_a2b0.shape[1]});
+										dim_1.input({packed_a_shape[0], packed_a_shape[1]}, D_a2b0.shape[1], packed_a_shape[2]);
 									}
 									rDs_a.insert_data(D_a);
 									rDs_a2b0.insert_data(D_a2b0);

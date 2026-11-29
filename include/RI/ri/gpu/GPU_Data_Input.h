@@ -124,6 +124,12 @@ class Input : public Pair_Packs<TA,TAC,Input_Pack<Tdata_CPU>>
 
     // All registrations are deferred; the API remains usable by existing callers.
     void defer_input_copies() {}
+    void transpose_first_axes_on_pack(bool enabled) { transpose_on_pack = enabled; }
+    Shape_Vector packed_shape(const Shape_Vector &source) const
+    {
+        if (!transpose_on_pack) return source;
+        return {source[1], source[0], source[2]};
+    }
     void bind_resident_blocks(const Block_Map *blocks) { resident_blocks=blocks; }
 
 	void finish_deferred_copies()
@@ -145,14 +151,14 @@ class Input : public Pair_Packs<TA,TAC,Input_Pack<Tdata_CPU>>
         #pragma omp parallel for schedule(static)
         for(int owner=0;owner<static_cast<int>(slot_sizes().size());++owner)
             for(const Copy_Task &task:copy_tasks[owner])
-                copy_data_impl(host_values.get()+slot_begin[owner]+task.pos,*task.tensor,Same_data_layout());
+                pack_values(host_values.get()+slot_begin[owner]+task.pos, *task.tensor);
 		this->copy_tasks.clear();
 	}
 
     const Pack& insert(const TA &Aa,const TAC &Ab,const Tensor<Tdata_CPU> &tensor)
     {
         Entry &pack=this->local_packs()[Aa][Ab];
-        if(!pack.exist) { pack.exist=true; pack.shape=tensor.shape; pack.tensor=&tensor; }
+        if(!pack.exist) { pack.exist=true; pack.shape=packed_shape(tensor.shape); pack.tensor=&tensor; }
         pending.push_back(&pack);
         return pack;
     }
@@ -217,6 +223,29 @@ class Input : public Pair_Packs<TA,TAC,Input_Pack<Tdata_CPU>>
 		const Tensor<Tdata_CPU> *tensor;
 		std::size_t pos;
 	};
+
+    bool transpose_on_pack = false;
+
+    // For C[u,p,i] the GPU plan consumes C[p,u,i]. Materialize only
+    // the slices in this stage, directly in the existing upload buffer.
+    void pack_values(Tdata_GPU *dest, const Tensor<Tdata_CPU> &tensor) const
+    {
+        if (!transpose_on_pack) {
+            copy_data_impl(dest, tensor, Same_data_layout());
+            return;
+        }
+        const auto nu = tensor.shape[0], np = tensor.shape[1], ni = tensor.shape[2];
+        for (std::size_t p = 0; p < np; ++p)
+            for (std::size_t u = 0; u < nu; ++u) {
+                const auto *src = tensor.ptr() + (u*np+p)*ni;
+                auto *row = dest + (p*nu+u)*ni;
+                if constexpr (Same_data_layout::value)
+                    std::copy_n(src, ni, row);
+                else
+                    for (std::size_t i = 0; i < ni; ++i)
+                        row[i] = GPU_Backend::data_to_GPU(src[i]);
+            }
+    }
 
 	static void copy_data_impl(Tdata_GPU *dest, const Tensor<Tdata_CPU> &tensor, std::true_type)
 	{
