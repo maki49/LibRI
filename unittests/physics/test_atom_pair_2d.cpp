@@ -1,6 +1,7 @@
 // Run the same executable under mpirun -np 1, 4, and 6. The last layout is rectangular.
 #include <RI/physics/GW_AtomPair.h>
 #include <RI/physics/RPA_AtomPair.h>
+#include <RI/physics/RPA_Loop3_2D.h>
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -253,22 +254,39 @@ void run(int rank, int tasks) {
         compare("Sigma",gw.Sigmas,sigma,rank,tasks);
         gw.free_Gs("positive"); gw.free_Ws("screened"); gw.free_Cs("orbitals");
     }
-    auto check_chi0 = [&](auto& rpa) {
+    auto check_chi0 = [&](auto& rpa, const char* label, bool check_missing) {
         setup(rpa);
         rpa.set_Cs(c.local,threshold,"orbitals");
         rpa.set_Gs_pos(gp.local,threshold,"positive");
         rpa.set_Gs_neg(gn.local,threshold,"negative");
         rpa.cal_chi0s({"orbitals","positive","negative"});
-        compare("chi0",rpa.chi0s,chi,rank,tasks);
+        compare(label,rpa.chi0s,chi,rank,tasks);
         rpa.set_Gs_neg({},0,"negative");
         rpa.cal_chi0s({"orbitals","positive","negative"});
         int empty = rpa.chi0s.empty();
         MPI_Allreduce(MPI_IN_PLACE,&empty,1,MPI_INT,MPI_MIN,MPI_COMM_WORLD);
         if (!empty) throw std::logic_error("Empty negative-time G must give an empty chi0 on every rank");
-        rpa.free_Gs_neg("negative"); rpa.free_Gs_pos("positive"); rpa.free_Cs("orbitals");
+        if (check_missing) {
+            if (rank == 0) rpa.free_Gs_neg("negative");
+            int rejected = 0;
+            try {
+                rpa.cal_chi0s({"orbitals","positive","negative"});
+            } catch (const std::invalid_argument&) {
+                rejected = 1;
+            }
+            MPI_Allreduce(MPI_IN_PLACE, &rejected, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+            if (!rejected) throw std::logic_error("Missing negative-time G must fail collectively");
+        }
+        if (!check_missing || rank != 0) rpa.free_Gs_neg("negative");
+        rpa.free_Gs_pos("positive"); rpa.free_Cs("orbitals");
     };
     RI::RPA_AtomPair rpa;
-    check_chi0(rpa);
+    check_chi0(rpa, "chi0_atom_pair", false);
+    for (int edge : {0, 3}) {
+        RI::RPA_Loop3_2D cpu;
+        cpu.select_layout(edge);
+        check_chi0(cpu, edge == 0 ? "chi0_loop3_pair" : "chi0_loop3_block", true);
+    }
 }
 
 } // namespace

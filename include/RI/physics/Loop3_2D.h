@@ -1,5 +1,6 @@
 #pragma once
 #include "Loop3_Product2D.h"
+#include "Pair2D_Chi0.h"
 #include <RI/ri/Label_Tools.h>
 #include <climits>
 #include <memory>
@@ -154,6 +155,31 @@ public:
         if (block_edge) layout=std::make_unique<BlockCyclic::Layout>(g,block_edge);
         products.set_layout(layout.get());
     }
+    // Reuse C * G for the direct and crossed terms of each signed pass.
+    Map chi0(const Map& c, const Map& positive, const Map& negative) {
+        if (left != right || left[1] != left[2])
+            throw std::invalid_argument("chi0 requires a common orbital basis");
+        const auto& ao = left[1];
+        const auto& aux = left[0];
+        detail::validate(grid, c, aux, ao, &ao);
+        detail::validate(grid, positive, ao, ao, nullptr);
+        detail::validate(grid, negative, ao, ao, nullptr);
+
+        const auto compound = detail::compound(aux, ao);
+        auto sums = Pair2D::detail::slots(grid);
+        auto accumulate = [&](const Map& gp, const Map& gn) {
+            auto x = products(c, false, gn, false, compound, ao, ao);
+            {
+                auto y = products(gp, false, c, true, ao, ao, compound);
+                detail::close_right_into(grid, left, right, y, x, true, sums);
+            }
+            Pair2D::chi0_detail::add_direct(grid, ao, aux, x, c, gp, sums);
+        };
+        accumulate(positive, negative);
+        accumulate(negative, positive);
+        return Pair2D::detail::release(grid, sums);
+    }
+
     Map cal_loop3(Pattern label,const Map& a,const Map& b,const Map& first,const Map& second) {
         int tag=int(label),lo=0,hi=0;
         MPI_Allreduce(&tag,&lo,1,MPI_INT,MPI_MIN,grid.comm()); MPI_Allreduce(&tag,&hi,1,MPI_INT,MPI_MAX,grid.comm());
