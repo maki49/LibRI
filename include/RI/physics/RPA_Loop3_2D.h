@@ -8,11 +8,23 @@ namespace RI {
 class RPA_Loop3_2D : public RPA_AtomPair {
     using Base=RPA_AtomPair;
     int edge_=0;
+    bool gpu_requested_ = false;
 public:
+    void use_gpu(bool enabled = true) {
+        if (flag_finish.stru) throw std::logic_error("Select the chi0 backend before set_parallel");
+        gpu_requested_ = enabled;
+    }
     // Zero selects atom-pair panels. A positive width selects block-cyclic SUMMA.
     void select_layout(int edge) {
         if (flag_finish.stru) throw std::logic_error("Select chi0 layout before set_parallel");
         edge_=edge;
+    }
+    void set_parallel(const MPI_Comm& comm, const std::map<int, Position>& positions,
+                      const std::array<Position, 3>& lattice, const Cell& period) {
+        const bool gamma = period == Cell{1,1,1} && !ao_.empty();
+        const int mode = gpu_requested_ && !gamma ? -1 : edge_;
+        Loop3::detail::validate_options(comm, mode, gpu_requested_);
+        Base::set_parallel(comm, positions, lattice, period);
     }
     void cal_chi0s(const std::array<std::string,3>& suffix={"","",""}) {
         if (!grid_) return Base::cal_chi0s(suffix);
@@ -24,7 +36,7 @@ public:
         if (!present)
             throw std::invalid_argument("Missing C or signed G for Loop3 chi0");
         const Loop3::Dims dims{aux_, ao_, ao_};
-        Loop3::Contractions solver(*grid_, dims, dims, edge_);
+        Loop3::Contractions solver(*grid_, dims, dims, edge_, gpu_requested_);
         chi0s = native_output(solver.chi0(c->second, positive->second, negative->second));
     }
 };

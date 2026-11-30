@@ -127,6 +127,16 @@ inline void validate(const Grid& grid,const Map& input,const Sizes& d0,const Siz
     MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,grid.comm());
     if (bad) throw std::invalid_argument("Invalid Loop3 input extent or atom-pair owner");
 }
+inline void validate_options(MPI_Comm comm, int block_width, bool gpu) {
+    int options[2] = {block_width, int(gpu)}, low[2], high[2];
+    MPI_Allreduce(options, low, 2, MPI_INT, MPI_MIN, comm);
+    MPI_Allreduce(options, high, 2, MPI_INT, MPI_MAX, comm);
+    if (low[0] != high[0] || low[1] != high[1] || low[0] < 0)
+        throw std::invalid_argument("Invalid or inconsistent Loop3 layout or GPU selection");
+#if !defined(__GPU_RI) || !defined(__DDLA_RI)
+    if (gpu) throw std::invalid_argument("Loop3 GPU products require the LibDDLA GPU build");
+#endif
+}
 } // namespace detail
 
 // Collective, unrestricted real Gamma contraction. Inputs are owner shards
@@ -142,11 +152,7 @@ public:
     // gpu enables LibDDLA products in either layout.
     Contractions(const Grid& g, const Dims& l, const Dims& r, int block_edge = 0, bool gpu = false)
         : grid(g), left(l), right(r), products(g) {
-        int options[2] = {block_edge, int(gpu)}, low[2], high[2];
-        MPI_Allreduce(options, low, 2, MPI_INT, MPI_MIN, g.comm());
-        MPI_Allreduce(options, high, 2, MPI_INT, MPI_MAX, g.comm());
-        if (low[0] != high[0] || low[1] != high[1] || block_edge < 0)
-            throw std::invalid_argument("Loop3 layout and backend must agree across ranks");
+        detail::validate_options(g.comm(), block_edge, gpu);
         std::size_t max_axis=0;
         for (const auto* dims : {&left,&right}) for (const auto& d:*dims) {
             Pair2D::detail::check_basis(g,d,d);

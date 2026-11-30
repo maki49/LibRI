@@ -193,15 +193,17 @@ void selection(MPI_Comm comm) {
     verify(pairs.Sigmas,reference(screened(c,cutoff),screened(w,cutoff),screened(g,cutoff)),comm,"atom_pair_control");
 }
 
-void run(MPI_Comm comm, int block_size) {
+void run(MPI_Comm comm, int block_size, bool gpu, bool atom_pairs) {
     int rank, tasks;
     MPI_Comm_rank(comm,&rank);
     MPI_Comm_size(comm,&tasks);
     Solver gw;
-    gw.use_dense_blocks(ao,aux,block_size);
+    gw.use_gpu(gpu);
+    if (atom_pairs) gw.use_atom_pairs(ao,aux);
+    else gw.use_dense_blocks(ao,aux,block_size);
     set_parallel(gw,comm,{1,1,1});
     gw.set_symmetry(false,{});
-    if (!gw.uses_dense_blocks())
+    if (gw.uses_dense_blocks() == atom_pairs)
         throw std::runtime_error("Requested CWCG backend was not selected");
     const std::string description = " ranks="+std::to_string(tasks)+" block="+std::to_string(block_size);
     auto set = [&](const Blocks& blocks) { return distributed_input(blocks,rank,tasks); };
@@ -255,7 +257,11 @@ int main(int argc, char** argv) {
     try {
         if (provided < MPI_THREAD_FUNNELED) throw std::runtime_error("MPI_THREAD_FUNNELED required");
         selection(comm);
-        for (int block : {1,3,64}) run(comm,block);
+        const std::string mode = argc == 2 ? argv[1] : "";
+        if (argc > 2 || (argc == 2 && mode != "--gpu-pair" && mode != "--gpu-block"))
+            throw std::invalid_argument("Expected no arguments, --gpu-pair or --gpu-block");
+        if (mode == "--gpu-pair") run(comm, 0, true, true);
+        else for (int block : {1,3,64}) run(comm, block, mode == "--gpu-block", false);
     } catch (const std::exception& error) {
         std::cerr << "rank " << rank << " -- " << error.what() << std::endl;
         MPI_Abort(comm,1);

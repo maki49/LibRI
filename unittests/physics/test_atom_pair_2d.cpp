@@ -237,7 +237,7 @@ void check_packed_panels(const Fixture& coeff, const std::vector<int>& ids) {
         }
 }
 
-void run(int rank, int tasks) {
+void run(int rank, int tasks, bool gpu) {
     isolate_gw_labels(rank,tasks);
     const Fixture c(0,rank,tasks), w(1,rank,tasks), gp(2,rank,tasks), gn(3,rank,tasks);
     Blocks sigma, chi;
@@ -283,9 +283,10 @@ void run(int rank, int tasks) {
     RI::RPA_AtomPair rpa;
     check_chi0(rpa, "chi0_atom_pair", false);
     for (int edge : {0, 3}) {
-        RI::RPA_Loop3_2D cpu;
-        cpu.select_layout(edge);
-        check_chi0(cpu, edge == 0 ? "chi0_loop3_pair" : "chi0_loop3_block", true);
+        RI::RPA_Loop3_2D solver;
+        solver.select_layout(edge);
+        solver.use_gpu(gpu);
+        check_chi0(solver, edge == 0 ? "chi0_loop3_pair" : "chi0_loop3_block", true);
     }
 }
 
@@ -299,7 +300,10 @@ int main(int argc, char** argv) {
     MPI_Comm_size(MPI_COMM_WORLD,&tasks);
     try {
         if (provided < requested) throw std::runtime_error("Requested MPI thread level unavailable");
-        run(rank,tasks);
+        const bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
+        if (argc > 2 || (argc == 2 && !gpu))
+            throw std::invalid_argument("Expected no arguments or --gpu");
+        run(rank,tasks,gpu);
     } catch (const std::exception& error) {
         std::cerr << "rank " << rank << " -- " << error.what() << std::endl;
         MPI_Abort(MPI_COMM_WORLD,1);
