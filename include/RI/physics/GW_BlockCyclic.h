@@ -34,7 +34,7 @@ public:
 #if defined(__GPU_RI) && defined(__DDLA_RI)
         gpu_context_.reset();
 #endif
-        gpu_solver_.reset();
+        gpu_pair_products_.reset();
         layout_.reset();
         axes_.reset();
         GW_AtomPair::set_parallel(comm, positions, lattice, period);
@@ -46,8 +46,10 @@ public:
                 gpu_context_ = std::make_unique<GPU_Backend::Context>(grid_->comm());
 #endif
         } else if (gpu_requested_) {
-            const Loop3::Dims dims{aux_, ao_, ao_};
-            gpu_solver_ = std::make_unique<Loop3::Contractions>(*grid_, dims, dims, mode, true);
+            Pair2D::detail::check_basis(*grid_, ao_, aux_);
+            auto products = std::make_unique<Loop3::detail::Products>(*grid_);
+            products->enable_gpu();
+            gpu_pair_products_ = std::move(products);
         }
     }
     bool uses_dense_blocks() const { return bool(layout_); }
@@ -83,7 +85,7 @@ public:
         flag_finish.Gs = false;
     }
     void cal_Sigmas(const std::array<std::string,3> &suffix = {"","",""}) {
-        if (!layout_ && !gpu_solver_) return GW_AtomPair::cal_Sigmas(suffix);
+        if (!layout_ && !gpu_pair_products_) return GW_AtomPair::cal_Sigmas(suffix);
         const auto c = inputs_.find("Cs_" + suffix[0]);
         const auto w = inputs_.find("Ws_" + suffix[1]);
         const auto g = inputs_.find("Gs_" + suffix[2]);
@@ -91,16 +93,8 @@ public:
         MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, grid_->comm());
         if (!available) throw std::invalid_argument("Missing C, W or G for 2D GW");
         Tiles out;
-        if (gpu_solver_) {
-            using Label::ab_ab;
-            for (const auto label : {ab_ab::a0b0_a1b1, ab_ab::a0b0_a1b2,
-                                     ab_ab::a0b0_a2b1, ab_ab::a0b0_a2b2}) {
-                auto contribution = gpu_solver_->cal_loop3(label, c->second, c->second, w->second, g->second);
-                for (auto& item : contribution) {
-                    auto entry = out.try_emplace(item.first, std::move(item.second));
-                    if (!entry.second) *entry.first->second.data += *item.second.data;
-                }
-            }
+        if (gpu_pair_products_) {
+            contract_atom_pairs_gpu(c->second, w->second, g->second, out);
         }
 #if defined(__GPU_RI) && defined(__DDLA_RI)
         else if (gpu_context_) {
@@ -121,10 +115,42 @@ private:
     int edge_ = 64;
     std::unique_ptr<Block2D::BasisAxes> axes_;
     std::unique_ptr<BlockCyclic::Layout> layout_;
-    std::unique_ptr<Loop3::Contractions> gpu_solver_;
+    std::unique_ptr<Loop3::detail::Products> gpu_pair_products_;
 #if defined(__GPU_RI) && defined(__DDLA_RI)
     std::unique_ptr<GPU_Backend::Context> gpu_context_;
 #endif
+
+    void contract_atom_pairs_gpu(const Tiles& c, const Tiles& w, const Tiles& g, Tiles& out) {
+        const auto& grid = *grid_;
+        Pair2D::detail::check_field(grid, c, ao_, aux_, 'C');
+        Pair2D::detail::check_field(grid, w, ao_, aux_, 'W');
+        Pair2D::detail::check_field(grid, g, ao_, aux_, 'G');
+
+        const auto compound = Loop3::detail::compound(aux_, ao_);
+        const auto weights = Pair2D::local_weights(grid, w);
+        auto& products = *gpu_pair_products_;
+        auto add = [&out](Tiles contribution) {
+            for (auto& item : contribution) {
+                auto entry = out.try_emplace(item.first, std::move(item.second));
+                if (!entry.second) *entry.first->second.data += *item.second.data;
+            }
+        };
+        {
+            // Reuse X for the direct term and the weighted intermediate H.
+            auto x = products(c, false, g, false, compound, ao_, ao_);
+            auto direct = Pair2D::detail::slots(grid);
+            auto h = Pair2D::weight_x(grid, ao_, aux_, c, w, g, weights, std::move(x), direct);
+            out = Pair2D::detail::release(grid, direct);
+            add(products(h, false, c, false, ao_, compound, ao_));
+        }
+
+        const Loop3::Dims dims{aux_, ao_, ao_};
+        auto t = [&] {
+            auto y = products(g, false, c, true, ao_, ao_, compound);
+            return Loop3::detail::close_right(grid, dims, dims, y, w, false);
+        }();
+        add(products(c, true, t, false, ao_, compound, ao_));
+    }
 
     void set_field(const std::string &prefix, char role, const std::string &suffix,
                    const Native &input, double threshold) {
