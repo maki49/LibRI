@@ -4,6 +4,11 @@
 #include <RI/global/Blas_Interface.h>
 #include <mpi.h>
 
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+#include <RI/global/gpu/GPU_Backend.h>
+#include <exception>
+#endif
+
 #include <algorithm>
 #include <climits>
 #include <cstddef>
@@ -310,9 +315,11 @@ inline Matrix transpose(const Matrix& a) {
     return t;
 }
 
-// SUMMA for two operands on the same scalar layout. Each process row and
-// column receives a panel for the current K block before updating its C shard.
-inline void gemm(const Matrix& a, const Matrix& b, Matrix& c, double beta = 0.0) {
+namespace detail {
+
+// Each process row and column receives a panel for the current K block.
+template<class Multiply>
+void summa(const Matrix& a, const Matrix& b, Matrix& c, double beta, const Multiply& multiply) {
     const auto& grid = a.layout();
     if (&grid != &b.layout() || &grid != &c.layout() || a.cols() != b.rows() ||
         a.rows() != c.rows() || b.cols() != c.cols() || &a == &c || &b == &c)
@@ -342,11 +349,98 @@ inline void gemm(const Matrix& a, const Matrix& b, Matrix& c, double beta = 0.0)
         detail::broadcast(left.data(), m * k, a_root, grid.row_comm());
         detail::broadcast(right.data(), k * n, b_root, grid.col_comm());
         if (m && n)
-            Blas_Interface::gemm('N', 'N', int(m), int(n), int(k), 1.0,
-                                 left.data(), int(k), right.data(), int(n),
-                                 k0 == 0 ? beta : 1.0, c.data(), int(n));
+            multiply(left.data(), right.data(), int(m), int(n), int(k), k0 == 0 ? beta : 1.0);
     }
 }
+
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+class GPUSummaProduct {
+public:
+    GPUSummaProduct(GPU_Backend::Queue queue, Matrix& target) : queue(queue), target(target) {}
+    GPUSummaProduct(const GPUSummaProduct&) = delete;
+    GPUSummaProduct& operator=(const GPUSummaProduct&) = delete;
+    ~GPUSummaProduct() {
+        if (storage) {
+            ddla::ddlaSynchronize(queue);
+            ddla::ddlaFree(queue, storage);
+        }
+    }
+
+    void multiply(const double* left, const double* right, int m, int n, int k, double beta) {
+        const auto a = std::size_t(m) * k, b = std::size_t(k) * n;
+        if (!storage) {
+            const auto c = target.local_rows() * target.local_cols();
+            if (a + b + c > std::numeric_limits<std::size_t>::max() / sizeof(double))
+                throw std::length_error("GPU SUMMA scratch exceeds addressable storage");
+            GPU_Backend::allocate(&storage, a + b + c, queue);
+            // The first K panel is the widest, so its offsets serve later panels.
+            device_right = storage + a;
+            device_result = device_right + b;
+            if (beta != 0.0) GPU_Backend::upload(c, target.data(), device_result, queue);
+        }
+        GPU_Backend::upload(a, left, storage, queue);
+        GPU_Backend::upload(b, right, device_right, queue);
+        // Devices consume column-major B^T A^T for LibRI's row-major C.
+        ddla::gemm(queue, 'N', 'N', n, m, k, 1.0, device_right, n, storage, k,
+                   beta, device_result, n);
+        // The host buffers will hold the next MPI panel.
+        GPU_Backend::sync(queue);
+    }
+
+    void finish() {
+        if (!storage) return;
+        const auto c = target.local_rows() * target.local_cols();
+        GPU_Backend::download(c, device_result, target.data(), queue);
+        GPU_Backend::sync(queue);
+    }
+
+private:
+    GPU_Backend::Queue queue;
+    Matrix& target;
+    double* storage = nullptr;
+    double* device_right = nullptr;
+    double* device_result = nullptr;
+};
+#endif
+
+} // namespace detail
+
+inline void gemm(const Matrix& a, const Matrix& b, Matrix& c, double beta = 0.0) {
+    detail::summa(a, b, c, beta,
+                  [&](const double* left, const double* right, int m, int n, int k, double scale) {
+        Blas_Interface::gemm('N', 'N', m, n, k, 1.0, left, k, right, n, scale, c.data(), n);
+    });
+}
+
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+inline void gemm_gpu(const Matrix& a, const Matrix& b, Matrix& c, GPU_Backend::Queue queue,
+                     double beta = 0.0) {
+    detail::GPUSummaProduct product(queue, c);
+    std::exception_ptr error;
+    detail::summa(a, b, c, beta,
+                  [&](const double* left, const double* right, int m, int n, int k, double scale) {
+        if (error) return;
+        try {
+            product.multiply(left, right, m, n, k, scale);
+        } catch (...) {
+            error = std::current_exception();
+            ddla::ddlaSynchronize(queue);
+        }
+    });
+    if (!error) {
+        try {
+            product.finish();
+        } catch (...) {
+            error = std::current_exception();
+        }
+    }
+    // Even after a device error, every rank participates in the panel broadcasts.
+    int failed = static_cast<bool>(error);
+    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, a.layout().comm());
+    if (error) std::rethrow_exception(error);
+    if (failed) throw std::runtime_error("GPU SUMMA failed on a peer rank");
+}
+#endif
 
 } // namespace BlockCyclic
 } // namespace RI

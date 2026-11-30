@@ -23,6 +23,7 @@ struct GemmJob {
 class GPUBatches {
 public:
     explicit GPUBatches(MPI_Comm comm) : context(comm) {}
+    GPU_Backend::Queue queue() { return context.queue(); }
     ~GPUBatches() {
         ddla::ddlaSynchronize(context.queue());
         if (device_values) ddla::ddlaFree(context.queue(), device_values);
@@ -139,7 +140,7 @@ public:
 #if defined(__GPU_RI) && defined(__DDLA_RI)
         gpu_batches = std::make_unique<GPUBatches>(grid.comm());
 #else
-        throw std::invalid_argument("Loop3 GPU atom-pair products require the LibDDLA GPU build");
+        throw std::invalid_argument("Loop3 GPU products require the LibDDLA GPU build");
 #endif
     }
     // Outer matrix indices are atom IDs with an arbitrary local basis width.
@@ -153,7 +154,12 @@ public:
             {
                 auto left=Block2D::from_pairs_oriented(*layout,atom_index,a,Orientation{ta?k:r,ta?r:k,false,'G'},ta);
                 auto right=Block2D::from_pairs_oriented(*layout,atom_index,b,Orientation{tb?c:k,tb?k:c,false,'G'},tb);
-                BlockCyclic::gemm(left, right, product);
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+                if (gpu_batches)
+                    BlockCyclic::gemm_gpu(left, right, product, gpu_batches->queue());
+                else
+#endif
+                    BlockCyclic::gemm(left, right, product);
             }
             return Block2D::to_pairs_oriented(grid,*layout,product,Orientation{r,c,false,'G'},
                 [&](std::size_t i,std::size_t j){ return Shape_Vector{r.width(i),c.width(j)}; });

@@ -42,8 +42,11 @@ int main(int argc,char** argv) {
         if (original) {
             reference.set_parallel(grid.comm(),positions,lattice,{1,1,1},labels);
         } else {
-            if (method!="pair" && method!="block" && method!="pair-gpu") throw std::invalid_argument("unknown layout");
-            candidate=std::make_unique<Contractions>(grid,l,r,method=="block"?32:0,method=="pair-gpu");
+            const bool block = method == "block" || method == "block-gpu";
+            const bool gpu = method == "pair-gpu" || method == "block-gpu";
+            if (!block && method != "pair" && method != "pair-gpu")
+                throw std::invalid_argument("unknown layout");
+            candidate = std::make_unique<Contractions>(grid, l, r, block ? 32 : 0, gpu);
         }
         for (auto field:Label::array_ab) {
             Native local;
