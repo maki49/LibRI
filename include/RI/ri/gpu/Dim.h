@@ -103,6 +103,12 @@ class Dim
     { if(!cached_layout) std::vector<int>().swap(shapes); }
     ~Dim() { if(!cached_layout) GPU_Backend::free(d_m, queue_); }
     int* data() const { return d_m; }
+    int uniform_extent(int count) const {
+        const auto& v=cached_layout?cached_layout->shapes:shapes;
+        if(v.empty() || v.size()!=std::size_t(count)) return 0;
+        for(int x:v) if(x!=v.front()) return 0;
+        return v.front();
+    }
 
     GPU_Backend::Queue queue_ = nullptr;
     std::vector<int> shapes;

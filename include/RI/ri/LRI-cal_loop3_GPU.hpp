@@ -23,6 +23,7 @@
 #include "gpu/GPU_Data_Tmp.h"
 #include "gpu/GPU_Data_Output.h"
 #include "gpu/Dim.h"
+#include "gpu/GPU_Batched_Gemm.h"
 
 #include <omp.h>
 #include <typeinfo>
@@ -112,6 +113,17 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 		resident = this->gpu_resident_blocks.get();
 	}
 	GPU_Backend::Queue &queue = resident ? resident->queue() : call_context->queue();
+#ifdef RI_GPU_BATCHED_GEMM
+	const std::vector<Label::ab_ab> gw_labels{
+		Label::ab_ab::a0b0_a1b1, Label::ab_ab::a0b0_a1b2,
+		Label::ab_ab::a0b0_a2b1, Label::ab_ab::a0b0_a2b2};
+	const auto screened = this->data_ab_name.find(Label::ab::a0b0);
+	const bool tuned_gw = labels == gw_labels && screened != this->data_ab_name.end()
+		&& screened->second.compare(0, 3, "Ws_") == 0;
+	GPU_Batched_Gemm::FixedBatch fixed_batch(tuned_gw);
+#else
+	GPU_Batched_Gemm::FixedBatch fixed_batch;
+#endif
     if(!cache.dimension_context || cache.dimension_communicator != this->mpi_comm)
     {
         cache.dimension_context = resident ? resident->context_owner() : call_context;
@@ -246,18 +258,19 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_1.upload(queue, context_owner);
 
 					constexpr bool C0_left = true;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array, rDs_a0b0.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a1b1.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
 						C0_left,
-						rDs_mul.first_offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_mul.first_offsets(), rDs_tmp_segments_size, queue, 0);
 					GPU_Backend::sync(queue);
+					fixed_batch.record();
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a0b0,rDs_a1b1,rDs_tmp,rDs_mul,dim_0,dim_1);
 
 					// D_result = D_mul * D_a
@@ -310,13 +323,14 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_a.upload(queue);
 					dim_2.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a.d_array, rDs_mul.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
-						rDs_output.offsets().size(), queue);
+						rDs_output.offsets(), queue, 1);
 					GPU_Backend::sync(queue);
+					fixed_batch.record();
 					GPU_Data::release_completed_uploads(rDs_output,rDs_mul,rDs_a,dim_2);
 
 					rDs_output.download(Ds_result, queue, fac_add_Ds);
@@ -393,17 +407,17 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_1.upload(queue, context_owner);
 
 					constexpr bool C0_left = true;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array, rDs_a1b0.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a0b1.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
 						C0_left,
-						rDs_mul.first_offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_mul.first_offsets(), rDs_tmp_segments_size, queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a0b1,rDs_a1b0,rDs_tmp,rDs_mul,dim_0,dim_1);
 
@@ -447,12 +461,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_a.upload(queue);
 					dim_2.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a.d_array, rDs_mul.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
-						rDs_output.offsets().size(), queue);
+						rDs_output.offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_output,rDs_mul,rDs_a,dim_2);
 
@@ -538,13 +552,14 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array, rDs_a1b2.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
-						rDs_mul.first_offsets().size(), queue);
+						rDs_mul.first_offsets(), queue, 2);
 					GPU_Backend::sync(queue);
+					fixed_batch.record();
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a1b2,rDs_mul,dim_0);
 
 					// D_result = D_mul * D_a * D_a0b0
@@ -613,18 +628,19 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_2.upload(queue, context_owner);
 
 					constexpr bool C0_left = false;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_2, rDs_a0b0.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
 						C0_left,
-						rDs_output.offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_output.offsets(), rDs_tmp_segments_size, queue, 3);
 					GPU_Backend::sync(queue);
+					fixed_batch.record();
 					GPU_Data::release_completed_uploads(rDs_tmp,rDs_output,rDs_mul,rDs_a,rDs_a0b0,dim_1,dim_2);
 
 					rDs_output.download(Ds_result, queue, fac_add_Ds);
@@ -693,12 +709,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a1b2.d_array, rDs_b.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
-						rDs_mul.first_offsets().size(), queue);
+						rDs_mul.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a1b2,rDs_mul,dim_0);
 
@@ -753,17 +769,17 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_2.upload(queue, context_owner);
 
 					constexpr bool C0_left = false;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a0b1.d_array, rDs_mul.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::Trans, GPU_Backend::NoTrans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
 						C0_left,
-						rDs_output.offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_output.offsets(), rDs_tmp_segments_size, queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_tmp,rDs_output,rDs_mul,rDs_a,rDs_a0b1,dim_1,dim_2);
 
@@ -833,12 +849,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array, rDs_a0b2.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
-						rDs_mul.first_offsets().size(), queue);
+						rDs_mul.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a0b2,rDs_mul,dim_0);
 
@@ -893,17 +909,17 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_2.upload(queue, context_owner);
 
 					constexpr bool C0_left = false;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_2, rDs_a1b0.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
 						C0_left,
-						rDs_output.offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_output.offsets(), rDs_tmp_segments_size, queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_tmp,rDs_output,rDs_mul,rDs_a,rDs_a1b0,dim_1,dim_2);
 
@@ -973,12 +989,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a0b2.d_array, rDs_b.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
-						rDs_mul.first_offsets().size(), queue);
+						rDs_mul.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a0b2,rDs_mul,dim_0);
 
@@ -1034,17 +1050,17 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_2.upload(queue, context_owner);
 
 					constexpr bool C0_left = false;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a1b1.d_array, rDs_mul.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::Trans, GPU_Backend::NoTrans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
 						C0_left,
-						rDs_output.offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_output.offsets(), rDs_tmp_segments_size, queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_tmp,rDs_output,rDs_mul,rDs_a,rDs_a1b1,dim_1,dim_2);
 
@@ -1131,13 +1147,14 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a2b1.d_array, rDs_a.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
-						rDs_mul.first_offsets().size(), queue);
+						rDs_mul.first_offsets(), queue, 4);
 					GPU_Backend::sync(queue);
+					fixed_batch.record();
 					GPU_Data::release_completed_uploads(rDs_a,rDs_a2b1,rDs_mul,dim_0);
 
 					// D_result = D_mul * D_a0b0 * D_b
@@ -1205,18 +1222,19 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_2.upload(queue, context_owner);
 
 					constexpr bool C0_left = true;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a0b0.d_array, rDs_mul.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::Trans, GPU_Backend::NoTrans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
 						C0_left,
-						rDs_output.offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_output.offsets(), rDs_tmp_segments_size, queue, 5);
 					GPU_Backend::sync(queue);
+					fixed_batch.record();
 					GPU_Data::release_completed_uploads(rDs_tmp,rDs_output,rDs_mul,rDs_b,rDs_a0b0,dim_1,dim_2);
 
 					rDs_output.download(Ds_result, queue, fac_add_Ds);
@@ -1285,12 +1303,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::NoTrans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a.d_array, rDs_a2b0.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
-						rDs_mul.first_offsets().size(), queue);
+						rDs_mul.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_a,rDs_a2b0,rDs_mul,dim_0);
 
@@ -1345,17 +1363,17 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_2.upload(queue, context_owner);
 
 					constexpr bool C0_left = true;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::NoTrans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_2, rDs_a0b1.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::NoTrans, GPU_Backend::NoTrans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
 						C0_left,
-						rDs_output.offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_output.offsets(), rDs_tmp_segments_size, queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_tmp,rDs_output,rDs_mul,rDs_b,rDs_a0b1,dim_1,dim_2);
 
@@ -1425,12 +1443,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a2b1.d_array, rDs_a.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
-						rDs_mul.first_offsets().size(), queue);
+						rDs_mul.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_a,rDs_a2b1,rDs_mul,dim_0);
 
@@ -1485,17 +1503,17 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_2.upload(queue, context_owner);
 
 					constexpr bool C0_left = true;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a1b0.d_array, rDs_mul.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::Trans, GPU_Backend::NoTrans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
 						C0_left,
-						rDs_output.offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_output.offsets(), rDs_tmp_segments_size, queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_tmp,rDs_output,rDs_mul,rDs_b,rDs_a1b0,dim_1,dim_2);
 
@@ -1566,12 +1584,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::NoTrans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a.d_array, rDs_a2b0.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
-						rDs_mul.first_offsets().size(), queue);
+						rDs_mul.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_a,rDs_a2b0,rDs_mul,dim_0);
 
@@ -1626,17 +1644,17 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_2.upload(queue, context_owner);
 
 					constexpr bool C0_left = true;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::NoTrans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_2, rDs_a1b1.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::NoTrans, GPU_Backend::NoTrans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
 						C0_left,
-						rDs_output.offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_output.offsets(), rDs_tmp_segments_size, queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_tmp,rDs_output,rDs_mul,rDs_b,rDs_a1b1,dim_1,dim_2);
 
@@ -1722,13 +1740,14 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a2b2.d_array, rDs_a.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
-						rDs_mul.first_offsets().size(), queue);
+						rDs_mul.first_offsets(), queue, 6);
 					GPU_Backend::sync(queue);
+					fixed_batch.record();
 					GPU_Data::release_completed_uploads(rDs_a,rDs_a2b2,rDs_mul,dim_0);
 
 					// D_result = D_mul * D_a0b0 * D_b
@@ -1797,18 +1816,19 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_2.upload(queue, context_owner);
 
 					constexpr bool C0_left = true;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a0b0.d_array, rDs_mul.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
 						C0_left,
-						rDs_output.offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_output.offsets(), rDs_tmp_segments_size, queue, 7);
 					GPU_Backend::sync(queue);
+					fixed_batch.record();
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a0b0,rDs_mul,rDs_tmp,rDs_output,dim_1,dim_2);
 
 					rDs_output.download(Ds_result, queue, fac_add_Ds);
@@ -1877,12 +1897,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a2b2.d_array, rDs_a.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
-						rDs_mul.first_offsets().size(), queue);
+						rDs_mul.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_a,rDs_a2b2,rDs_mul,dim_0);
 
@@ -1937,17 +1957,17 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_2.upload(queue, context_owner);
 
 					constexpr bool C0_left = true;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a0b1.d_array, rDs_mul.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
 						C0_left,
-						rDs_output.offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_output.offsets(), rDs_tmp_segments_size, queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a0b1,rDs_mul,rDs_tmp,rDs_output,dim_1,dim_2);
 
@@ -2016,12 +2036,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a2b2.d_array, rDs_a.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
-						rDs_mul.first_offsets().size(), queue);
+						rDs_mul.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_a,rDs_a2b2,rDs_mul,dim_0);
 
@@ -2077,17 +2097,17 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_2.upload(queue, context_owner);
 
 					constexpr bool C0_left = true;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a1b0.d_array, rDs_mul.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
 						C0_left,
-						rDs_output.offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_output.offsets(), rDs_tmp_segments_size, queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a1b0,rDs_mul,rDs_tmp,rDs_output,dim_1,dim_2);
 
@@ -2156,12 +2176,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a2b2.d_array, rDs_a.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul.d_array_1,
-						rDs_mul.first_offsets().size(), queue);
+						rDs_mul.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_a,rDs_a2b2,rDs_mul,dim_0);
 
@@ -2216,17 +2236,17 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					dim_2.upload(queue, context_owner);
 
 					constexpr bool C0_left = true;
-					GPU_Backend::gemmVbatched2s(
+					GPU_Batched_Gemm::gemm2(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a1b1.d_array, rDs_mul.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{0}, rDs_tmp.d_array,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
 						C0_left,
-						rDs_output.offsets().size(), rDs_tmp_segments_size, queue);
+						rDs_output.offsets(), rDs_tmp_segments_size, queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a1b1,rDs_mul,rDs_tmp,rDs_output,dim_1,dim_2);
 
@@ -2297,12 +2317,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul_1.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array, rDs_a1b2.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul_1.d_array_1,
-						rDs_mul_1.first_offsets().size(), queue);
+						rDs_mul_1.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a1b2,rDs_mul_1,dim_0);
 
@@ -2346,12 +2366,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul_2.upload_1st(queue);
 					dim_1.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a2b1.d_array, rDs_a.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul_2.d_array_1,
-						rDs_mul_2.first_offsets().size(), queue);
+						rDs_mul_2.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_a,rDs_a2b1,rDs_mul_2,dim_1);
 
@@ -2388,12 +2408,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_output.upload(queue);
 					dim_2.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul_2.d_array_2, rDs_mul_1.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
-						rDs_output.offsets().size(), queue);
+						rDs_output.offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_mul_1,rDs_mul_2,rDs_output,dim_2);
 
@@ -2462,12 +2482,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul_1.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a0b2.d_array, rDs_b.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul_1.d_array_1,
-						rDs_mul_1.first_offsets().size(), queue);
+						rDs_mul_1.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a0b2,rDs_mul_1,dim_0);
 
@@ -2511,12 +2531,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul_2.upload_1st(queue);
 					dim_1.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::NoTrans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a.d_array, rDs_a2b0.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul_2.d_array_1,
-						rDs_mul_2.first_offsets().size(), queue);
+						rDs_mul_2.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_a,rDs_a2b0,rDs_mul_2,dim_1);
 
@@ -2553,12 +2573,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_output.upload(queue);
 					dim_2.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::NoTrans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul_2.d_array_2, rDs_mul_1.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
-						rDs_output.offsets().size(), queue);
+						rDs_output.offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_mul_1,rDs_mul_2,rDs_output,dim_2);
 
@@ -2626,12 +2646,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul_1.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_b.d_array, rDs_a0b2.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul_1.d_array_1,
-						rDs_mul_1.first_offsets().size(), queue);
+						rDs_mul_1.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a0b2,rDs_mul_1,dim_0);
 
@@ -2675,12 +2695,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul_2.upload_1st(queue);
 					dim_1.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a2b1.d_array, rDs_a.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul_2.d_array_1,
-						rDs_mul_2.first_offsets().size(), queue);
+						rDs_mul_2.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_a,rDs_a2b1,rDs_mul_2,dim_1);
 
@@ -2717,12 +2737,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_output.upload(queue);
 					dim_2.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::Trans, GPU_Backend::Trans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul_2.d_array_2, rDs_mul_1.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
-						rDs_output.offsets().size(), queue);
+						rDs_output.offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_mul_1,rDs_mul_2,rDs_output,dim_2);
 
@@ -2790,12 +2810,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul_1.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::Trans,
-						dim_0.m.data(), dim_0.n.data(), dim_0.k.data(),
+						dim_0,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a1b2.d_array, rDs_b.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul_1.d_array_1,
-						rDs_mul_1.first_offsets().size(), queue);
+						rDs_mul_1.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_b,rDs_a1b2,rDs_mul_1,dim_0);
 
@@ -2839,12 +2859,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_mul_2.upload_1st(queue);
 					dim_1.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::NoTrans,
-						dim_1.m.data(), dim_1.n.data(), dim_1.k.data(),
+						dim_1,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_a.d_array, rDs_a2b0.d_array,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul_2.d_array_1,
-						rDs_mul_2.first_offsets().size(), queue);
+						rDs_mul_2.first_offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_a,rDs_a2b0,rDs_mul_2,dim_1);
 
@@ -2881,12 +2901,12 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_output.upload(queue);
 					dim_2.upload(queue, context_owner);
 
-					GPU_Backend::gemmVbatched(
+					GPU_Batched_Gemm::gemm(fixed_batch,
 						GPU_Backend::NoTrans, GPU_Backend::NoTrans,
-						dim_2.m.data(), dim_2.n.data(), dim_2.k.data(),
+						dim_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_mul_2.d_array_2, rDs_mul_1.d_array_2,
 						GPU_Backend::Type_to_GPU<Tdata>{1}, rDs_output.d_array,
-						rDs_output.offsets().size(), queue);
+						rDs_output.offsets(), queue);
 					GPU_Backend::sync(queue);
 					GPU_Data::release_completed_uploads(rDs_mul_1,rDs_mul_2,rDs_output,dim_2);
 
