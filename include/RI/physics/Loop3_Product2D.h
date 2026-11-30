@@ -1,6 +1,11 @@
 #pragma once
 #include "GW_Block2D.h"
 #include <array>
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+#include <RI/global/gpu/GPU_Backend.h>
+#include <exception>
+#include <memory>
+#endif
 
 namespace RI { namespace Loop3 {
 using namespace Pair2D;
@@ -14,6 +19,98 @@ struct GemmJob {
 };
 
 
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+class GPUBatches {
+public:
+    explicit GPUBatches(MPI_Comm comm) : context(comm) {}
+    ~GPUBatches() {
+        ddla::ddlaSynchronize(context.queue());
+        if (device_values) ddla::ddlaFree(context.queue(), device_values);
+        if (device_pointers) ddla::ddlaFree(context.queue(), device_pointers);
+    }
+
+    void run(const std::vector<GemmJob>& jobs, bool ta, bool tb, MPI_Comm comm) {
+        std::exception_ptr error;
+        try {
+            multiply(jobs, ta, tb);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        int failed = static_cast<bool>(error);
+        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, comm);
+        if (error) std::rethrow_exception(error);
+        if (failed) throw std::runtime_error("Loop3 GPU GEMM failed on a peer rank");
+    }
+
+private:
+    GPU_Backend::Context context;
+    double* device_values = nullptr;
+    double** device_pointers = nullptr;
+    std::size_t value_capacity = 0, pointer_capacity = 0;
+    std::vector<double> host_values;
+    std::vector<double*> host_pointers;
+
+    template<class T>
+    void reserve(T*& data, std::size_t& capacity, std::size_t count) {
+        if (count <= capacity) return;
+        auto queue = context.queue();
+        GPU_Backend::free(data, queue);
+        data = nullptr;
+        capacity = 0;
+        GPU_Backend::allocate(&data, count, queue);
+        capacity = count;
+    }
+
+    void multiply(const std::vector<GemmJob>& jobs, bool ta, bool tb) {
+        std::map<std::array<int, 3>, std::vector<const GemmJob*>> groups;
+        for (const auto& job : jobs) groups[{job.m, job.n, job.k}].push_back(&job);
+        const auto queue = context.queue();
+        // Target 64 MiB of matrix storage. Run a larger product by itself.
+        constexpr std::size_t target_elements = 8u << 20;
+        for (const auto& group : groups) {
+            const auto [m, n, k] = group.first;
+            const auto& items = group.second;
+            const std::size_t a = std::size_t(m) * k, b = std::size_t(k) * n, c = std::size_t(m) * n;
+            const auto limit = std::max<std::size_t>(1, target_elements / (a + b + c));
+            for (std::size_t first = 0; first < items.size();) {
+                const auto count = std::min(limit, items.size() - first);
+                const auto input_count = count * (a + b);
+                const auto output_count = count * c;
+                const auto total = input_count + output_count;
+                if (total > host_values.max_size())
+                    throw std::length_error("Loop3 GPU batch exceeds supported storage");
+                host_values.resize(std::max(input_count, output_count));
+                host_pointers.resize(3 * count);
+                reserve(device_values, value_capacity, total);
+                reserve(device_pointers, pointer_capacity, host_pointers.size());
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto* job = items[first + i];
+                    const auto left = i * a, right = count * a + i * b;
+                    std::copy_n(job->a, a, host_values.data() + left);
+                    std::copy_n(job->b, b, host_values.data() + right);
+                    host_pointers[i] = device_values + left;
+                    host_pointers[count + i] = device_values + right;
+                    host_pointers[2 * count + i] = device_values + input_count + i * c;
+                }
+                GPU_Backend::upload(input_count, host_values.data(), device_values, queue);
+                GPU_Backend::upload(host_pointers.size(), host_pointers.data(), device_pointers, queue);
+                // Row-major C = A B becomes column-major C^T = B^T A^T.
+                ddla::gemmBatched(queue, tb ? 'T' : 'N', ta ? 'T' : 'N', n, m, k, 1.0,
+                                  device_pointers + count, tb ? k : n,
+                                  device_pointers, ta ? m : k, 0.0,
+                                  device_pointers + 2 * count, n, static_cast<int>(count));
+                GPU_Backend::download(output_count, device_values + input_count, host_values.data(), queue);
+                GPU_Backend::sync(queue);
+                for (std::size_t i = 0; i < count; ++i)
+                    for (std::size_t j = 0; j < c; ++j)
+                        items[first + i]->out[j] += host_values[i * c + j];
+                first += count;
+            }
+        }
+    }
+};
+#endif
+
 inline Sizes compound(const Sizes& a,const Sizes& b) {
     Sizes sizes;
     for (auto item:a) sizes.emplace(item.first,item.second*b.at(item.first));
@@ -24,6 +121,9 @@ class Products {
     const Grid& grid;
     const BlockCyclic::Layout* layout;
     std::map<int,std::size_t> atom_index;
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+    std::unique_ptr<GPUBatches> gpu_batches;
+#endif
     Block2D::Axis axis(const Sizes& dims) const {
         Block2D::Axis a;
         for (int i:grid.atoms()) a.append(dims.at(i));
@@ -35,6 +135,13 @@ public:
         for (int atom:grid.atoms()) atom_index.emplace(atom,atom_index.size());
     }
     void set_layout(const BlockCyclic::Layout* value) { layout=value; }
+    void enable_gpu() {
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+        gpu_batches = std::make_unique<GPUBatches>(grid.comm());
+#else
+        throw std::invalid_argument("Loop3 GPU atom-pair products require the LibDDLA GPU build");
+#endif
+    }
     // Outer matrix indices are atom IDs with an arbitrary local basis width.
     // A transposed operand keeps its native key and contiguous storage.
     Map operator()(const Map& a,bool ta,const Map& b,bool tb,
@@ -66,6 +173,12 @@ public:
                 jobs.push_back({lp.values.data()+lp.offsets[x],rp.values.data()+rp.offsets[y],
                                 result[index].ptr(),int(m),int(n),int(inner.at(mid))});
             }
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+            if (gpu_batches) {
+                gpu_batches->run(jobs, ta, tb, grid.comm());
+                continue;
+            }
+#endif
             #pragma omp parallel for schedule(static)
             for (std::size_t t=0;t<jobs.size();++t) {
                 const auto& j=jobs[t];

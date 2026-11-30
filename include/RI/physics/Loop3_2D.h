@@ -139,13 +139,16 @@ class Contractions {
     detail::Products products;
 public:
     // block_edge=0 selects atom-pair panels; a positive edge selects scalar block-cyclic SUMMA.
-    Contractions(const Grid& g, const Dims& l, const Dims& r, int block_edge = 0)
+    // gpu enables LibDDLA products in the atom-pair layout.
+    Contractions(const Grid& g, const Dims& l, const Dims& r, int block_edge = 0, bool gpu = false)
         : grid(g), left(l), right(r), products(g) {
-        int low = 0, high = 0;
-        MPI_Allreduce(&block_edge, &low, 1, MPI_INT, MPI_MIN, g.comm());
-        MPI_Allreduce(&block_edge, &high, 1, MPI_INT, MPI_MAX, g.comm());
-        if (low != high || low < 0)
-            throw std::invalid_argument("Loop3 block width must be nonnegative and equal on all ranks");
+        int options[2] = {block_edge, int(gpu)}, low[2], high[2];
+        MPI_Allreduce(options, low, 2, MPI_INT, MPI_MIN, g.comm());
+        MPI_Allreduce(options, high, 2, MPI_INT, MPI_MAX, g.comm());
+        if (low[0] != high[0] || low[1] != high[1] || block_edge < 0)
+            throw std::invalid_argument("Loop3 layout and backend must agree across ranks");
+        if (gpu && block_edge)
+            throw std::invalid_argument("Loop3 GPU products require the atom-pair layout");
         std::size_t max_axis=0;
         for (const auto* dims : {&left,&right}) for (const auto& d:*dims) {
             Pair2D::detail::check_basis(g,d,d);
@@ -154,6 +157,7 @@ public:
         if (max_axis && max_axis>INT_MAX/max_axis) throw std::length_error("Loop3 local BLAS dimensions overflow");
         if (block_edge) layout=std::make_unique<BlockCyclic::Layout>(g,block_edge);
         products.set_layout(layout.get());
+        if (gpu) products.enable_gpu();
     }
     // Reuse C * G for the direct and crossed terms of each signed pass.
     Map chi0(const Map& c, const Map& positive, const Map& negative) {
