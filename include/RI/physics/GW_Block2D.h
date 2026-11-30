@@ -285,9 +285,10 @@ inline void contract_owned_gpu(const Grid& grid, const Sizes& ao, const Sizes& a
                                const BasisAxes& axes, const Layout& layout,
                                const Map& c, const Map& w, const Map& g, Map& sigma,
                                GPU_Backend::Queue queue) {
+    BlockCyclic::detail::GPUSummaWorkspace workspace(queue);
     detail::contract_owned(grid, ao, aux, axes, layout, c, w, g, sigma,
-        [queue](const Matrix& left, const Matrix& right, Matrix& result, double beta) {
-            BlockCyclic::gemm_gpu(left, right, result, queue, beta);
+        [&workspace](const Matrix& left, const Matrix& right, Matrix& result, double beta) {
+            BlockCyclic::detail::gemm_gpu(left, right, result, workspace, beta);
         });
 }
 #endif

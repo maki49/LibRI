@@ -354,25 +354,50 @@ void summa(const Matrix& a, const Matrix& b, Matrix& c, double beta, const Multi
 }
 
 #if defined(__GPU_RI) && defined(__DDLA_RI)
-class GPUSummaProduct {
+class GPUSummaWorkspace {
 public:
-    GPUSummaProduct(GPU_Backend::Queue queue, Matrix& target) : queue(queue), target(target) {}
-    GPUSummaProduct(const GPUSummaProduct&) = delete;
-    GPUSummaProduct& operator=(const GPUSummaProduct&) = delete;
-    ~GPUSummaProduct() {
-        if (storage) {
-            ddla::ddlaSynchronize(queue);
-            ddla::ddlaFree(queue, storage);
+    explicit GPUSummaWorkspace(GPU_Backend::Queue queue) : queue_(queue) {}
+    GPUSummaWorkspace(const GPUSummaWorkspace&) = delete;
+    GPUSummaWorkspace& operator=(const GPUSummaWorkspace&) = delete;
+    ~GPUSummaWorkspace() {
+        if (storage_) {
+            ddla::ddlaSynchronize(queue_);
+            ddla::ddlaFree(queue_, storage_);
         }
     }
 
+    GPU_Backend::Queue queue() const { return queue_; }
+
+    double* reserve(std::size_t count) {
+        if (count > capacity_) {
+            if (count > std::numeric_limits<std::size_t>::max() / sizeof(double))
+                throw std::length_error("GPU SUMMA scratch exceeds addressable storage");
+            GPU_Backend::free(storage_, queue_);
+            storage_ = nullptr;
+            capacity_ = 0;
+            GPU_Backend::allocate(&storage_, count, queue_);
+            capacity_ = count;
+        }
+        return storage_;
+    }
+
+private:
+    GPU_Backend::Queue queue_;
+    double* storage_ = nullptr;
+    std::size_t capacity_ = 0;
+};
+
+class GPUSummaProduct {
+public:
+    GPUSummaProduct(GPUSummaWorkspace& workspace, Matrix& target)
+        : workspace(workspace), target(target) {}
+
     void multiply(const double* left, const double* right, int m, int n, int k, double beta) {
         const auto a = std::size_t(m) * k, b = std::size_t(k) * n;
+        const auto queue = workspace.queue();
         if (!storage) {
             const auto c = target.local_rows() * target.local_cols();
-            if (a + b + c > std::numeric_limits<std::size_t>::max() / sizeof(double))
-                throw std::length_error("GPU SUMMA scratch exceeds addressable storage");
-            GPU_Backend::allocate(&storage, a + b + c, queue);
+            storage = workspace.reserve(a + b + c);
             // The first K panel is the widest, so its offsets serve later panels.
             device_right = storage + a;
             device_result = device_right + b;
@@ -390,17 +415,46 @@ public:
     void finish() {
         if (!storage) return;
         const auto c = target.local_rows() * target.local_cols();
+        const auto queue = workspace.queue();
         GPU_Backend::download(c, device_result, target.data(), queue);
         GPU_Backend::sync(queue);
     }
 
 private:
-    GPU_Backend::Queue queue;
+    GPUSummaWorkspace& workspace;
     Matrix& target;
     double* storage = nullptr;
     double* device_right = nullptr;
     double* device_result = nullptr;
 };
+
+inline void gemm_gpu(const Matrix& a, const Matrix& b, Matrix& c, GPUSummaWorkspace& workspace, double beta) {
+    GPUSummaProduct product(workspace, c);
+    std::exception_ptr error;
+    summa(a, b, c, beta,
+                  [&](const double* left, const double* right, int m, int n, int k, double scale) {
+        if (error) return;
+        try {
+            product.multiply(left, right, m, n, k, scale);
+        } catch (...) {
+            error = std::current_exception();
+            ddla::ddlaSynchronize(workspace.queue());
+        }
+    });
+    if (!error) {
+        try {
+            product.finish();
+        } catch (...) {
+            error = std::current_exception();
+            ddla::ddlaSynchronize(workspace.queue());
+        }
+    }
+    // Even after a device error, every rank participates in the panel broadcasts.
+    int failed = static_cast<bool>(error);
+    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, a.layout().comm());
+    if (error) std::rethrow_exception(error);
+    if (failed) throw std::runtime_error("GPU SUMMA failed on a peer rank");
+}
 #endif
 
 } // namespace detail
@@ -415,30 +469,8 @@ inline void gemm(const Matrix& a, const Matrix& b, Matrix& c, double beta = 0.0)
 #if defined(__GPU_RI) && defined(__DDLA_RI)
 inline void gemm_gpu(const Matrix& a, const Matrix& b, Matrix& c, GPU_Backend::Queue queue,
                      double beta = 0.0) {
-    detail::GPUSummaProduct product(queue, c);
-    std::exception_ptr error;
-    detail::summa(a, b, c, beta,
-                  [&](const double* left, const double* right, int m, int n, int k, double scale) {
-        if (error) return;
-        try {
-            product.multiply(left, right, m, n, k, scale);
-        } catch (...) {
-            error = std::current_exception();
-            ddla::ddlaSynchronize(queue);
-        }
-    });
-    if (!error) {
-        try {
-            product.finish();
-        } catch (...) {
-            error = std::current_exception();
-        }
-    }
-    // Even after a device error, every rank participates in the panel broadcasts.
-    int failed = static_cast<bool>(error);
-    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, a.layout().comm());
-    if (error) std::rethrow_exception(error);
-    if (failed) throw std::runtime_error("GPU SUMMA failed on a peer rank");
+    detail::GPUSummaWorkspace workspace(queue);
+    detail::gemm_gpu(a, b, c, workspace, beta);
 }
 #endif
 
