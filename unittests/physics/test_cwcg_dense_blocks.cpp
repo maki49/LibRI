@@ -241,8 +241,8 @@ void run(MPI_Comm comm, int block_size, bool gpu, bool atom_pairs) {
     gw.cal_Sigmas(names);
     verify(gw.Sigmas,reference(screened(c,cutoff),screened(w,cutoff),screened(g,cutoff)),
            comm,"named_reuse"+description);
-    if (gpu && !atom_pairs) {
-        gw.free_Cs(names[0]);
+    if (gpu) {
+        if (rank == 0) gw.free_Cs(names[0]);
         expect_invalid(comm,"Freed C suffix",[&] { gw.cal_Sigmas(names); });
         auto replacement = c;
         for (auto& item : replacement) {

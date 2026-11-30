@@ -5,6 +5,7 @@
 #include <RI/global/gpu/GPU_Backend.h>
 #include <exception>
 #include <memory>
+#include <optional>
 #endif
 
 namespace RI { namespace Loop3 {
@@ -20,58 +21,20 @@ struct GemmJob {
 
 
 #if defined(__GPU_RI) && defined(__DDLA_RI)
-class GPUProducts {
+class GPUAtomPairBatches {
 public:
-    explicit GPUProducts(MPI_Comm comm) : context(comm), summa_workspace(context.queue()) {}
-
-    void gemm_block_cyclic(const BlockCyclic::Matrix& a, const BlockCyclic::Matrix& b,
-                           BlockCyclic::Matrix& c) {
-        BlockCyclic::detail::gemm_gpu(a, b, c, summa_workspace, 0.0);
-    }
-
-    ~GPUProducts() {
-        ddla::ddlaSynchronize(context.queue());
-        if (device_values) ddla::ddlaFree(context.queue(), device_values);
-        if (device_pointers) ddla::ddlaFree(context.queue(), device_pointers);
-    }
-
-    void run(const std::vector<GemmJob>& jobs, bool ta, bool tb, MPI_Comm comm) {
-        std::exception_ptr error;
-        try {
-            multiply(jobs, ta, tb);
-        } catch (...) {
-            error = std::current_exception();
-        }
-        int failed = static_cast<bool>(error);
-        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, comm);
-        if (error) std::rethrow_exception(error);
-        if (failed) throw std::runtime_error("Loop3 GPU GEMM failed on a peer rank");
-    }
-
-private:
-    GPU_Backend::Context context;
-    BlockCyclic::detail::GPUSummaWorkspace summa_workspace;
-    double* device_values = nullptr;
-    double** device_pointers = nullptr;
-    std::size_t value_capacity = 0, pointer_capacity = 0;
-    std::vector<double> host_values;
-    std::vector<double*> host_pointers;
-
-    template<class T>
-    void reserve(T*& data, std::size_t& capacity, std::size_t count) {
-        if (count <= capacity) return;
-        auto queue = context.queue();
-        GPU_Backend::free(data, queue);
-        data = nullptr;
-        capacity = 0;
-        GPU_Backend::allocate(&data, count, queue);
-        capacity = count;
+    explicit GPUAtomPairBatches(GPU_Backend::Queue queue) : queue(queue) {}
+    GPUAtomPairBatches(const GPUAtomPairBatches&) = delete;
+    GPUAtomPairBatches& operator=(const GPUAtomPairBatches&) = delete;
+    ~GPUAtomPairBatches() {
+        ddla::ddlaSynchronize(queue);
+        if (device_values) ddla::ddlaFree(queue, device_values);
+        if (device_pointers) ddla::ddlaFree(queue, device_pointers);
     }
 
     void multiply(const std::vector<GemmJob>& jobs, bool ta, bool tb) {
         std::map<std::array<int, 3>, std::vector<const GemmJob*>> groups;
         for (const auto& job : jobs) groups[{job.m, job.n, job.k}].push_back(&job);
-        const auto queue = context.queue();
         // Target 64 MiB of matrix storage. Run a larger product by itself.
         constexpr std::size_t target_elements = 8u << 20;
         for (const auto& group : groups) {
@@ -115,6 +78,58 @@ private:
             }
         }
     }
+
+private:
+    GPU_Backend::Queue queue;
+    double* device_values = nullptr;
+    double** device_pointers = nullptr;
+    std::size_t value_capacity = 0, pointer_capacity = 0;
+    std::vector<double> host_values;
+    std::vector<double*> host_pointers;
+
+    template<class T>
+    void reserve(T*& data, std::size_t& capacity, std::size_t count) {
+        if (count <= capacity) return;
+        GPU_Backend::free(data, queue);
+        data = nullptr;
+        capacity = 0;
+        GPU_Backend::allocate(&data, count, queue);
+        capacity = count;
+    }
+
+};
+
+class GPUProducts {
+public:
+    explicit GPUProducts(MPI_Comm comm) : context(comm), summa_workspace(context.queue()) {}
+
+    void gemm_block_cyclic(const BlockCyclic::Matrix& a, const BlockCyclic::Matrix& b,
+                           BlockCyclic::Matrix& c) {
+        BlockCyclic::detail::gemm_gpu(a, b, c, summa_workspace, 0.0);
+    }
+
+    void release_atom_pair_workspace() { atom_pair_batches.reset(); }
+
+    void run(const std::vector<GemmJob>& jobs, bool ta, bool tb, MPI_Comm comm) {
+        std::exception_ptr error;
+        try {
+            if (!jobs.empty()) {
+                if (!atom_pair_batches) atom_pair_batches.emplace(context.queue());
+                atom_pair_batches->multiply(jobs, ta, tb);
+            }
+        } catch (...) {
+            error = std::current_exception();
+        }
+        int failed = static_cast<bool>(error);
+        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, comm);
+        if (error) std::rethrow_exception(error);
+        if (failed) throw std::runtime_error("Loop3 GPU GEMM failed on a peer rank");
+    }
+
+private:
+    GPU_Backend::Context context;
+    BlockCyclic::detail::GPUSummaWorkspace summa_workspace;
+    std::optional<GPUAtomPairBatches> atom_pair_batches;
 };
 #endif
 
@@ -147,6 +162,11 @@ public:
         gpu_products = std::make_unique<GPUProducts>(grid.comm());
 #else
         throw std::invalid_argument("Loop3 GPU products require the LibDDLA GPU build");
+#endif
+    }
+    void release_atom_pair_workspace() {
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+        if (gpu_products) gpu_products->release_atom_pair_workspace();
 #endif
     }
     // Outer matrix indices are atom IDs with an arbitrary local basis width.

@@ -73,7 +73,11 @@ public:
         flag_finish.Gs = true;
     }
     void free_Cs(const std::string &suffix = "") {
-        if (!uses_dense_blocks()) return GW_AtomPair::free_Cs(suffix);
+        if (!uses_dense_blocks()) {
+            GW_AtomPair::free_Cs(suffix);
+            if (gpu_pair_products_) gpu_pair_products_->release_atom_pair_workspace();
+            return;
+        }
         inputs_.erase("Cs_" + suffix);
 #if defined(__GPU_RI) && defined(__DDLA_RI)
         if (block_gpu_) block_gpu_->workspace.reset();
