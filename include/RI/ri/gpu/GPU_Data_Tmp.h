@@ -39,11 +39,18 @@ class Tmp
     }
     const std::vector<std::size_t>& element_counts() const { return cached_sizes ? *cached_sizes : h_array; }
     void bind_layout(const std::vector<std::size_t> &sizes) { cached_sizes = &sizes; }
-    std::vector<GPU_Backend::Int> upload(std::size_t memory_limit,GPU_Backend::Queue queue)
+    std::vector<GPU_Backend::Int> upload(std::size_t memory_limit,GPU_Backend::Queue queue, std::size_t target_bytes = 0)
     {
         this->queue_=queue;
         prepare_layout();
-        const std::size_t limit=std::min(totalSize,memory_limit/sizeof(Tdata_GPU));
+        std::size_t limit=std::min(totalSize,memory_limit/sizeof(Tdata_GPU));
+        if (target_bytes && !element_counts().empty())
+        {
+            // Keep each intermediate tensor contiguous, including outliers larger than the target.
+            const auto &sizes = element_counts();
+            const auto largest = *std::max_element(sizes.begin(), sizes.end());
+            limit = std::min(limit, std::max(largest, target_bytes/sizeof(Tdata_GPU)));
+        }
         for(auto size:element_counts())
             if(size>limit) throw std::length_error("LibRI temporary tensor exceeds segment capacity");
         GPU_Backend::allocate(&d_data,limit, queue);

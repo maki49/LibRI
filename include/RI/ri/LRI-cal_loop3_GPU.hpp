@@ -26,6 +26,7 @@
 
 #include <omp.h>
 #include <typeinfo>
+#include <cstdlib>
 
 #ifdef __MKL_RI
 #include <mkl_service.h>
@@ -77,6 +78,18 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 		std::tie(Ds_a_transpose, Ds_b_transpose) = tools.cal_Ds_transpose(labels);
 	const Matrix_Map &packed_a_source = pack_transposes ? data_wrapper(Label::ab::a).Ds_ab : Ds_a_transpose;
 	const Matrix_Map &packed_b_source = pack_transposes ? data_wrapper(Label::ab::b).Ds_ab : Ds_b_transpose;
+	std::size_t workspace_target = std::size_t(512) << 20;
+	const char *workspace_option = std::getenv("LIBRI_GPU_WORKSPACE_MIB");
+	if (!workspace_option)
+		workspace_option = std::getenv("LIBRI_LEGACY_CWCG_WORKSPACE_MIB");
+	if (workspace_option)
+	{
+		char *end = nullptr;
+		const long mib = std::strtol(workspace_option, &end, 10);
+		if (end == workspace_option || *end || mib < 1 || mib > 5120)
+			throw std::invalid_argument("LibRI GPU workspace target must be between 1 and 5120 MiB");
+		workspace_target = std::size_t(mib) << 20;
+	}
 
 	#ifdef __MKL_RI
 	const std::size_t mkl_threads = mkl_get_max_threads();
@@ -227,7 +240,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_b.upload(queue);
 					rDs_a0b0.upload(queue);
 					rDs_a1b1.upload(queue);
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_mul.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 					dim_1.upload(queue, context_owner);
@@ -374,7 +387,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_b.upload(queue);
 					rDs_a0b1.upload(queue);
 					rDs_a1b0.upload(queue);
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_mul.upload_1st(queue);
 					dim_0.upload(queue, context_owner);
 					dim_1.upload(queue, context_owner);
@@ -590,7 +603,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_a.finish_deferred_copies();
 					rDs_a0b0.finish_deferred_copies();
 
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_output.upload(queue);
 					rDs_mul.upload_2nd(queue);
 					rDs_a.upload(queue);
@@ -730,7 +743,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 						} // end for Aa01
 					} // end omp parallel
 
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_output.upload(queue);
 					rDs_mul.upload_2nd(queue);
 					rDs_a.upload(queue);
@@ -870,7 +883,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 						} // end for Aa01
 					} // end omp parallel
 
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_output.upload(queue);
 					rDs_mul.upload_2nd(queue);
 					rDs_a.upload(queue);
@@ -1011,7 +1024,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 						} // end for Aa01
 					} // end omp parallel
 
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_output.upload(queue);
 					rDs_mul.upload_2nd(queue);
 					rDs_a.upload(queue);
@@ -1182,7 +1195,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_b.finish_deferred_copies();
 					rDs_a0b0.finish_deferred_copies();
 
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_output.upload(queue);
 					rDs_mul.upload_2nd(queue);
 					rDs_b.upload(queue);
@@ -1322,7 +1335,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 						} // end for Ab01
 					} // end omp parallel
 
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_output.upload(queue);
 					rDs_mul.upload_2nd(queue);
 					rDs_b.upload(queue);
@@ -1462,7 +1475,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 						} // end for Ab01
 					} // end omp parallel
 
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_output.upload(queue);
 					rDs_mul.upload_2nd(queue);
 					rDs_b.upload(queue);
@@ -1603,7 +1616,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 						} // end for Ab01
 					} // end omp parallel
 
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_output.upload(queue);
 					rDs_mul.upload_2nd(queue);
 					rDs_b.upload(queue);
@@ -1777,7 +1790,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_b.upload(queue);
 					rDs_a0b0.upload(queue);
 					rDs_mul.upload_2nd(queue);
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_output.upload(queue);
 
 					dim_1.upload(queue, context_owner);
@@ -1917,7 +1930,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_b.upload(queue);
 					rDs_a0b1.upload(queue);
 					rDs_mul.upload_2nd(queue);
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_output.upload(queue);
 
 					dim_1.upload(queue, context_owner);
@@ -2057,7 +2070,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_b.upload(queue);
 					rDs_a1b0.upload(queue);
 					rDs_mul.upload_2nd(queue);
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_output.upload(queue);
 
 					dim_1.upload(queue, context_owner);
@@ -2196,7 +2209,7 @@ void LRI<TA,Tcell,Ndim,Tdata>::cal_loop3_GPU(
 					rDs_b.upload(queue);
 					rDs_a1b1.upload(queue);
 					rDs_mul.upload_2nd(queue);
-					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue);
+					const std::vector<GPU_Backend::Int> rDs_tmp_segments_size = rDs_tmp.upload(memory_limit, queue, workspace_target);
 					rDs_output.upload(queue);
 
 					dim_1.upload(queue, context_owner);

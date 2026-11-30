@@ -181,6 +181,15 @@ void check(const char* scalar)
         for(const auto value:*block.second.data) assert(value==T(0));
     RI::GPU_Data::Tmp<int, Key, T> empty;
     assert(empty.upload(8 * sizeof(T), queue).empty());
+    RI::GPU_Data::Tmp<int, Key, T> bounded;
+    for (std::size_t size : {3, 2, 5, 1})
+        bounded.insert({size});
+    const auto bounded_segments = bounded.upload(8 * sizeof(T), queue, 3 * sizeof(T));
+    assert(bounded_segments == std::vector<RI::GPU_Backend::Int>({2, 1, 1}));
+    assert(bounded.upload_pointers[1] == bounded.d_data + 3);
+    assert(bounded.upload_pointers[2] == bounded.d_data);
+    assert(bounded.upload_pointers[3] == bounded.d_data);
+    RI::GPU_Backend::sync(queue);
     std::cout << "PACK_THREADS_PASS " << scalar << " threads=" << omp_get_max_threads()
               << " entries=" << count << " segments=" << segments.size() << '\n';
 }
