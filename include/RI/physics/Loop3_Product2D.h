@@ -20,11 +20,16 @@ struct GemmJob {
 
 
 #if defined(__GPU_RI) && defined(__DDLA_RI)
-class GPUBatches {
+class GPUProducts {
 public:
-    explicit GPUBatches(MPI_Comm comm) : context(comm) {}
-    GPU_Backend::Queue queue() { return context.queue(); }
-    ~GPUBatches() {
+    explicit GPUProducts(MPI_Comm comm) : context(comm), summa_workspace(context.queue()) {}
+
+    void gemm_block_cyclic(const BlockCyclic::Matrix& a, const BlockCyclic::Matrix& b,
+                           BlockCyclic::Matrix& c) {
+        BlockCyclic::detail::gemm_gpu(a, b, c, summa_workspace, 0.0);
+    }
+
+    ~GPUProducts() {
         ddla::ddlaSynchronize(context.queue());
         if (device_values) ddla::ddlaFree(context.queue(), device_values);
         if (device_pointers) ddla::ddlaFree(context.queue(), device_pointers);
@@ -45,6 +50,7 @@ public:
 
 private:
     GPU_Backend::Context context;
+    BlockCyclic::detail::GPUSummaWorkspace summa_workspace;
     double* device_values = nullptr;
     double** device_pointers = nullptr;
     std::size_t value_capacity = 0, pointer_capacity = 0;
@@ -123,7 +129,7 @@ class Products {
     const BlockCyclic::Layout* layout;
     std::map<int,std::size_t> atom_index;
 #if defined(__GPU_RI) && defined(__DDLA_RI)
-    std::unique_ptr<GPUBatches> gpu_batches;
+    std::unique_ptr<GPUProducts> gpu_products;
 #endif
     Block2D::Axis axis(const Sizes& dims) const {
         Block2D::Axis a;
@@ -138,7 +144,7 @@ public:
     void set_layout(const BlockCyclic::Layout* value) { layout=value; }
     void enable_gpu() {
 #if defined(__GPU_RI) && defined(__DDLA_RI)
-        gpu_batches = std::make_unique<GPUBatches>(grid.comm());
+        gpu_products = std::make_unique<GPUProducts>(grid.comm());
 #else
         throw std::invalid_argument("Loop3 GPU products require the LibDDLA GPU build");
 #endif
@@ -155,8 +161,8 @@ public:
                 auto left=Block2D::from_pairs_oriented(*layout,atom_index,a,Orientation{ta?k:r,ta?r:k,false,'G'},ta);
                 auto right=Block2D::from_pairs_oriented(*layout,atom_index,b,Orientation{tb?c:k,tb?k:c,false,'G'},tb);
 #if defined(__GPU_RI) && defined(__DDLA_RI)
-                if (gpu_batches)
-                    BlockCyclic::gemm_gpu(left, right, product, gpu_batches->queue());
+                if (gpu_products)
+                    gpu_products->gemm_block_cyclic(left, right, product);
                 else
 #endif
                     BlockCyclic::gemm(left, right, product);
@@ -180,8 +186,8 @@ public:
                                 result[index].ptr(),int(m),int(n),int(inner.at(mid))});
             }
 #if defined(__GPU_RI) && defined(__DDLA_RI)
-            if (gpu_batches) {
-                gpu_batches->run(jobs, ta, tb, grid.comm());
+            if (gpu_products) {
+                gpu_products->run(jobs, ta, tb, grid.comm());
                 continue;
             }
 #endif
