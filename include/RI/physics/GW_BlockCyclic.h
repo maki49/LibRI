@@ -4,6 +4,9 @@
 #include "GW_Block2D.h"
 #include "Loop3_2D.h"
 #include <memory>
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+#include <optional>
+#endif
 
 namespace RI {
 
@@ -32,7 +35,7 @@ public:
         if ((selected_ && mode <= 0) || (!gamma && (selected_ || gpu_requested_))) mode = -1;
         Loop3::detail::validate_options(comm, mode, gpu_requested_);
 #if defined(__GPU_RI) && defined(__DDLA_RI)
-        gpu_context_.reset();
+        block_gpu_.reset();
 #endif
         gpu_pair_products_.reset();
         layout_.reset();
@@ -43,7 +46,7 @@ public:
             layout_ = std::make_unique<BlockCyclic::Layout>(*grid_, edge_);
 #if defined(__GPU_RI) && defined(__DDLA_RI)
             if (gpu_requested_)
-                gpu_context_ = std::make_unique<GPU_Backend::Context>(grid_->comm());
+                block_gpu_ = std::make_unique<BlockGPU>(grid_->comm());
 #endif
         } else if (gpu_requested_) {
             Pair2D::detail::check_basis(*grid_, ao_, aux_);
@@ -72,6 +75,9 @@ public:
     void free_Cs(const std::string &suffix = "") {
         if (!uses_dense_blocks()) return GW_AtomPair::free_Cs(suffix);
         inputs_.erase("Cs_" + suffix);
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+        if (block_gpu_) block_gpu_->workspace.reset();
+#endif
         flag_finish.Cs = false;
     }
     void free_Ws(const std::string &suffix = "") {
@@ -97,10 +103,11 @@ public:
             contract_atom_pairs_gpu(c->second, w->second, g->second, out);
         }
 #if defined(__GPU_RI) && defined(__DDLA_RI)
-        else if (gpu_context_) {
-            Block2D::contract_owned_gpu(*grid_, ao_, aux_, *axes_, *layout_,
-                                        c->second, w->second, g->second, out,
-                                        gpu_context_->queue());
+        else if (block_gpu_) {
+            auto& workspace = block_gpu_->workspace;
+            if (!workspace) workspace.emplace(block_gpu_->context.queue());
+            Block2D::detail::contract_owned_gpu(*grid_, ao_, aux_, *axes_, *layout_,
+                                               c->second, w->second, g->second, out, *workspace);
         }
 #endif
         else {
@@ -117,7 +124,12 @@ private:
     std::unique_ptr<BlockCyclic::Layout> layout_;
     std::unique_ptr<Loop3::detail::Products> gpu_pair_products_;
 #if defined(__GPU_RI) && defined(__DDLA_RI)
-    std::unique_ptr<GPU_Backend::Context> gpu_context_;
+    struct BlockGPU {
+        explicit BlockGPU(MPI_Comm comm) : context(comm) {}
+        GPU_Backend::Context context;
+        std::optional<BlockCyclic::detail::GPUSummaWorkspace> workspace;
+    };
+    std::unique_ptr<BlockGPU> block_gpu_;
 #endif
 
     void contract_atom_pairs_gpu(const Tiles& c, const Tiles& w, const Tiles& g, Tiles& out) {

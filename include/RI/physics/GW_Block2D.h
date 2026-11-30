@@ -281,15 +281,24 @@ inline void contract_owned(const Grid& grid, const Sizes& ao, const Sizes& aux,
 }
 
 #if defined(__GPU_RI) && defined(__DDLA_RI)
+namespace detail {
+inline void contract_owned_gpu(const Grid& grid, const Sizes& ao, const Sizes& aux,
+                               const BasisAxes& axes, const Layout& layout,
+                               const Map& c, const Map& w, const Map& g, Map& sigma,
+                               BlockCyclic::detail::GPUSummaWorkspace& workspace) {
+    contract_owned(grid, ao, aux, axes, layout, c, w, g, sigma,
+        [&workspace](const Matrix& left, const Matrix& right, Matrix& result, double beta) {
+            BlockCyclic::detail::gemm_gpu(left, right, result, workspace, beta);
+        });
+}
+} // namespace detail
+
 inline void contract_owned_gpu(const Grid& grid, const Sizes& ao, const Sizes& aux,
                                const BasisAxes& axes, const Layout& layout,
                                const Map& c, const Map& w, const Map& g, Map& sigma,
                                GPU_Backend::Queue queue) {
     BlockCyclic::detail::GPUSummaWorkspace workspace(queue);
-    detail::contract_owned(grid, ao, aux, axes, layout, c, w, g, sigma,
-        [&workspace](const Matrix& left, const Matrix& right, Matrix& result, double beta) {
-            BlockCyclic::detail::gemm_gpu(left, right, result, workspace, beta);
-        });
+    detail::contract_owned_gpu(grid, ao, aux, axes, layout, c, w, g, sigma, workspace);
 }
 #endif
 

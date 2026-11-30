@@ -241,6 +241,19 @@ void run(MPI_Comm comm, int block_size, bool gpu, bool atom_pairs) {
     gw.cal_Sigmas(names);
     verify(gw.Sigmas,reference(screened(c,cutoff),screened(w,cutoff),screened(g,cutoff)),
            comm,"named_reuse"+description);
+    if (gpu && !atom_pairs) {
+        gw.free_Cs(names[0]);
+        expect_invalid(comm,"Freed C suffix",[&] { gw.cal_Sigmas(names); });
+        auto replacement = c;
+        for (auto& item : replacement) {
+            item.second = item.second.copy();
+            *item.second.data *= 1.25;
+        }
+        gw.set_Cs(set(replacement),cutoff,names[0]);
+        gw.cal_Sigmas(names);
+        verify(gw.Sigmas,reference(screened(replacement,cutoff),screened(w,cutoff),screened(g,cutoff)),
+               comm,"coefficients_reloaded"+description);
+    }
     if (rank == 0) gw.free_Ws(names[1]);
     expect_invalid(comm,"Missing W suffix on one rank",[&] { gw.cal_Sigmas(names); });
 }
