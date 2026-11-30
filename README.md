@@ -42,7 +42,7 @@ backend on all ranks of the communicator.
   The input and output tiles use the atom-pair owners of `grid`.
   Use `grid.distribute` to convert additive native tensor maps to
   owner shards.
-- For GW, include `<RI/physics/GW_BlockCyclic.h>` and use
+- For GW, include `<RI/physics/GW_Loop3_2D.h>` and use
   `RI::GW_BlockCyclic`. Call `use_atom_pairs(ao, aux)` or
   `use_dense_blocks(ao, aux, block_width)` before `set_parallel()`.
   Then set C, W and G and call `cal_Sigmas()`.

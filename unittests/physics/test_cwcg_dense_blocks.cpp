@@ -1,5 +1,5 @@
 // Run under MPI with 1, 4 and 6 ranks (including a rectangular process grid).
-#include <RI/physics/GW_BlockCyclic.h>
+#include <RI/physics/GW_Loop3_2D.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
