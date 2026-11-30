@@ -176,13 +176,16 @@ inline Map to_pairs(const Grid& grid, const Layout& layout, const Matrix& source
     return to_pairs_oriented(grid,layout,source,o,[&](std::size_t r,std::size_t c){ return o.shape(axes,r,c); });
 }
 
+namespace detail {
+
 // Real, one-cell CWCG. The full matrix on the composite axis would be
 // K[(A,u,p),(B,v,s)] = W[A,B](u,v) G[A,B](p,s). Its quadratic storage in
 // the *compound* basis is avoided by the two center-local W stages.
-inline void contract_prepared(const Grid& grid, const Sizes& ao, const Sizes& aux,
+template<class Multiply>
+void contract_prepared(const Grid& grid, const Sizes& ao, const Sizes& aux,
                               const BasisAxes& axes, const Layout& layout,
                               const Matrix& c, const Matrix& g, const Map& center_c,
-                              const Map& weights, const Map& center_g, Map& sigma) {
+                              const Map& weights, const Map& center_g, Map& sigma, const Multiply& multiply) {
     const auto n = axes.ao.size(), f = axes.compound.size();
     const auto local_weights = Pair2D::local_weights(grid, weights);
     Matrix result(layout, n, n);
@@ -190,7 +193,7 @@ inline void contract_prepared(const Grid& grid, const Sizes& ao, const Sizes& au
         // X[(A,u,p),j] = sum_i C[(A,u,p),i] G[i,j].
         auto x = [&]() {
             Matrix numeric(layout, f, n);
-            BlockCyclic::gemm(c, g, numeric, 0.0);
+            multiply(c, g, numeric, 0.0);
             return to_pairs(grid, layout, numeric, axes, 'C');
         }();
         auto cells = Pair2D::detail::slots(grid);
@@ -200,13 +203,13 @@ inline void contract_prepared(const Grid& grid, const Sizes& ao, const Sizes& au
         Matrix numeric_h = from_pairs(layout, axes, h, 'H');
         h.clear();
         // Adds a0b0_a1b1 and a0b0_a2b1 to the already accumulated a0b0_a2b2.
-        BlockCyclic::gemm(numeric_h, c, result, 1.0);
+        multiply(numeric_h, c, result, 1.0);
     }
     {
         // Y[(B,v,s),p] = sum_j C[(B,v,s),j] G[p,j]. No symmetry of G is assumed.
         auto t = [&]() {
             Matrix numeric(layout, f, n);
-            BlockCyclic::gemm(c, BlockCyclic::transpose(g), numeric, 0.0);
+            multiply(c, BlockCyclic::transpose(g), numeric, 0.0);
             return to_pairs(grid, layout, numeric, axes, 'Y');
         }();
         Pair2D::weight_y(grid, ao, aux, local_weights, t);
@@ -215,10 +218,20 @@ inline void contract_prepared(const Grid& grid, const Sizes& ao, const Sizes& au
         Matrix t_transpose = from_pairs(layout, axes, t, 'C', true);
         t.clear();
         result = BlockCyclic::transpose(result);
-        BlockCyclic::gemm(t_transpose, c, result, 1.0); // (C^T T)^T = T^T C
+        multiply(t_transpose, c, result, 1.0); // (C^T T)^T = T^T C
         result = BlockCyclic::transpose(result);
     }
     sigma = to_pairs(grid, layout, result, axes, 'G');
+}
+
+} // namespace detail
+
+inline void contract_prepared(const Grid& grid, const Sizes& ao, const Sizes& aux,
+                              const BasisAxes& axes, const Layout& layout,
+                              const Matrix& c, const Matrix& g, const Map& center_c,
+                              const Map& weights, const Map& center_g, Map& sigma) {
+    detail::contract_prepared(grid, ao, aux, axes, layout, c, g, center_c, weights,
+                              center_g, sigma, BlockCyclic::gemm);
 }
 
 inline void contract(const Grid& grid, const Sizes& ao, const Sizes& aux,
@@ -242,19 +255,42 @@ inline void contract(const Grid& grid, const Sizes& ao, const Sizes& aux,
     contract_prepared(grid, ao, aux, axes, layout, c, g, center_c, weights, center_g, sigma);
 }
 
+namespace detail {
+
 // In the normal solver path the input redistribution has already delivered
 // the screened atoms to their pair owners. Keep that representation for the
 // weighted products. Only C and G participate in dense SUMMA.
-inline void contract_owned(const Grid& grid, const Sizes& ao, const Sizes& aux,
+template<class Multiply>
+void contract_owned(const Grid& grid, const Sizes& ao, const Sizes& aux,
                            const BasisAxes& axes, const Layout& layout,
-                           const Map& c, const Map& w, const Map& g, Map& sigma) {
+                           const Map& c, const Map& w, const Map& g, Map& sigma, const Multiply& multiply) {
     int present[3] = {!c.empty(), !w.empty(), !g.empty()};
     MPI_Allreduce(MPI_IN_PLACE, present, 3, MPI_INT, MPI_MAX, grid.comm());
     if (!present[0] || !present[1] || !present[2]) { sigma.clear(); return; }
     const auto cm = from_pairs(layout, axes, c, 'C');
     const auto gm = from_pairs(layout, axes, g, 'G');
-    contract_prepared(grid, ao, aux, axes, layout, cm, gm, c, w, g, sigma);
+    contract_prepared(grid, ao, aux, axes, layout, cm, gm, c, w, g, sigma, multiply);
 }
+
+} // namespace detail
+
+inline void contract_owned(const Grid& grid, const Sizes& ao, const Sizes& aux,
+                           const BasisAxes& axes, const Layout& layout,
+                           const Map& c, const Map& w, const Map& g, Map& sigma) {
+    detail::contract_owned(grid, ao, aux, axes, layout, c, w, g, sigma, BlockCyclic::gemm);
+}
+
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+inline void contract_owned_gpu(const Grid& grid, const Sizes& ao, const Sizes& aux,
+                               const BasisAxes& axes, const Layout& layout,
+                               const Map& c, const Map& w, const Map& g, Map& sigma,
+                               GPU_Backend::Queue queue) {
+    detail::contract_owned(grid, ao, aux, axes, layout, c, w, g, sigma,
+        [queue](const Matrix& left, const Matrix& right, Matrix& result, double beta) {
+            BlockCyclic::gemm_gpu(left, right, result, queue, beta);
+        });
+}
+#endif
 
 inline void contract(const Grid& grid, const Sizes& ao, const Sizes& aux,
                      const Map& c, const Map& w, const Map& g, Map& sigma, int block_size) {

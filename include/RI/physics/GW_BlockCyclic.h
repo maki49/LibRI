@@ -31,19 +31,26 @@ public:
         int mode = selected_ ? edge_ : 0;
         if ((selected_ && mode <= 0) || (!gamma && (selected_ || gpu_requested_))) mode = -1;
         Loop3::detail::validate_options(comm, mode, gpu_requested_);
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+        gpu_context_.reset();
+#endif
         gpu_solver_.reset();
         layout_.reset();
         axes_.reset();
         GW_AtomPair::set_parallel(comm, positions, lattice, period);
-        if (gpu_requested_) {
-            const Loop3::Dims dims{aux_, ao_, ao_};
-            gpu_solver_ = std::make_unique<Loop3::Contractions>(*grid_, dims, dims, mode, true);
-        } else if (selected_) {
+        if (selected_) {
             axes_ = std::make_unique<Block2D::BasisAxes>(*grid_, ao_, aux_);
             layout_ = std::make_unique<BlockCyclic::Layout>(*grid_, edge_);
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+            if (gpu_requested_)
+                gpu_context_ = std::make_unique<GPU_Backend::Context>(grid_->comm());
+#endif
+        } else if (gpu_requested_) {
+            const Loop3::Dims dims{aux_, ao_, ao_};
+            gpu_solver_ = std::make_unique<Loop3::Contractions>(*grid_, dims, dims, mode, true);
         }
     }
-    bool uses_dense_blocks() const { return selected_ && grid_; }
+    bool uses_dense_blocks() const { return bool(layout_); }
 
     void set_Cs(const Native &in, double threshold, const std::string &suffix = "") {
         if (!uses_dense_blocks()) return GW_AtomPair::set_Cs(in, threshold, suffix);
@@ -94,7 +101,15 @@ public:
                     if (!entry.second) *entry.first->second.data += *item.second.data;
                 }
             }
-        } else {
+        }
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+        else if (gpu_context_) {
+            Block2D::contract_owned_gpu(*grid_, ao_, aux_, *axes_, *layout_,
+                                        c->second, w->second, g->second, out,
+                                        gpu_context_->queue());
+        }
+#endif
+        else {
             Block2D::contract_owned(*grid_, ao_, aux_, *axes_, *layout_, c->second, w->second, g->second, out);
         }
         Sigmas = native_output(std::move(out));
@@ -107,6 +122,9 @@ private:
     std::unique_ptr<Block2D::BasisAxes> axes_;
     std::unique_ptr<BlockCyclic::Layout> layout_;
     std::unique_ptr<Loop3::Contractions> gpu_solver_;
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+    std::unique_ptr<GPU_Backend::Context> gpu_context_;
+#endif
 
     void set_field(const std::string &prefix, char role, const std::string &suffix,
                    const Native &input, double threshold) {
