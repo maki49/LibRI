@@ -1,0 +1,111 @@
+#pragma once
+
+#include "GW_AtomPair.h"
+#include "GW_Block2D.h"
+#include <memory>
+
+namespace RI {
+
+// Opt-in real, period-one GW on a scalar-basis block-cyclic process grid.
+// Specify the basis before set_parallel. Each rank enters the same setters
+// and contractions in the same order, as in GW_AtomPair.
+class GW_BlockCyclic : public GW_AtomPair {
+public:
+    void use_dense_blocks(Basis ao, Basis aux, int block_size = 64) {
+        GW_AtomPair::use_atom_pairs(std::move(ao), std::move(aux));
+        selected_ = true;
+        edge_ = block_size;
+    }
+    void use_atom_pairs(Basis ao, Basis aux) {
+        GW_AtomPair::use_atom_pairs(std::move(ao), std::move(aux));
+        selected_ = false;
+    }
+    void set_parallel(const MPI_Comm &comm, const std::map<int, Position> &positions,
+                      const std::array<Position, 3> &lattice, const Cell &period) {
+        // Check selection before any rank enters a backend-specific collective.
+        int mode = selected_ ? edge_ : 0, low = 0, high = 0;
+        if (selected_ && (mode <= 0 || period != Cell{1,1,1} || ao_.empty())) mode = -1;
+        MPI_Allreduce(&mode, &low, 1, MPI_INT, MPI_MIN, comm);
+        MPI_Allreduce(&mode, &high, 1, MPI_INT, MPI_MAX, comm);
+        if (low != high || low < 0)
+            throw std::invalid_argument("Dense CWCG requires matching positive blocks, a basis and period one");
+        layout_.reset();
+        axes_.reset();
+        GW_AtomPair::set_parallel(comm, positions, lattice, period);
+        if (selected_) {
+            axes_ = std::make_unique<Block2D::BasisAxes>(*grid_, ao_, aux_);
+            layout_ = std::make_unique<BlockCyclic::Layout>(*grid_, edge_);
+        }
+    }
+    bool uses_dense_blocks() const { return bool(layout_); }
+
+    void set_Cs(const Native &in, double threshold, const std::string &suffix = "") {
+        if (!layout_) return GW_AtomPair::set_Cs(in, threshold, suffix);
+        set_field("Cs_", 'C', suffix, in, threshold);
+        flag_finish.Cs = true;
+    }
+    void set_Ws(const Native &in, double threshold, const std::string &suffix = "") {
+        if (!layout_) return GW_AtomPair::set_Ws(in, threshold, suffix);
+        set_field("Ws_", 'W', suffix, in, threshold);
+        flag_finish.Ws = true;
+    }
+    void set_Gs(const Native &in, double threshold, const std::string &suffix = "") {
+        if (!layout_) return GW_AtomPair::set_Gs(in, threshold, suffix);
+        set_field("Gs_", 'G', suffix, in, threshold);
+        flag_finish.Gs = true;
+    }
+    void free_Cs(const std::string &suffix = "") {
+        if (!layout_) return GW_AtomPair::free_Cs(suffix);
+        inputs_.erase("Cs_" + suffix);
+        flag_finish.Cs = false;
+    }
+    void free_Ws(const std::string &suffix = "") {
+        if (!layout_) return GW_AtomPair::free_Ws(suffix);
+        inputs_.erase("Ws_" + suffix);
+        flag_finish.Ws = false;
+    }
+    void free_Gs(const std::string &suffix = "") {
+        if (!layout_) return GW_AtomPair::free_Gs(suffix);
+        inputs_.erase("Gs_" + suffix);
+        flag_finish.Gs = false;
+    }
+    void cal_Sigmas(const std::array<std::string,3> &suffix = {"","",""}) {
+        if (!layout_) return GW_AtomPair::cal_Sigmas(suffix);
+        const auto c = inputs_.find("Cs_" + suffix[0]);
+        const auto w = inputs_.find("Ws_" + suffix[1]);
+        const auto g = inputs_.find("Gs_" + suffix[2]);
+        int available = c != inputs_.end() && w != inputs_.end() && g != inputs_.end();
+        MPI_Allreduce(MPI_IN_PLACE, &available, 1, MPI_INT, MPI_MIN, grid_->comm());
+        if (!available) throw std::invalid_argument("Missing C, W or G for dense CWCG");
+        Tiles out;
+        Block2D::contract_owned(*grid_, ao_, aux_, *axes_, *layout_, c->second, w->second, g->second, out);
+        Sigmas = native_output(std::move(out));
+    }
+
+private:
+    bool selected_ = false;
+    int edge_ = 64;
+    std::unique_ptr<Block2D::BasisAxes> axes_;
+    std::unique_ptr<BlockCyclic::Layout> layout_;
+
+    void set_field(const std::string &prefix, char role, const std::string &suffix,
+                   const Native &input, double threshold) {
+        auto tiles = screened_tiles(prefix, input, threshold, role == 'C' ? 3 : 2);
+        for (auto it = tiles.begin(); it != tiles.end();) {
+            auto& t = it->second;
+            // The dense representation previously dropped all-zero blocks on
+            // conversion to pairs, even for a negative screening threshold.
+            if (threshold < 0 && std::all_of(t.ptr(), t.ptr() + t.shape.get_shape_all(),
+                                             [](double value) { return value == 0.0; })) {
+                it = tiles.erase(it);
+            } else {
+                // Preserve the original setter's snapshot if the owner is also
+                // the input sender (Tensor copies can share their storage).
+                if (!t.data.unique()) t = t.copy();
+                ++it;
+            }
+        }
+        inputs_.insert_or_assign(prefix + suffix, std::move(tiles));
+    }
+};
+} // namespace RI
