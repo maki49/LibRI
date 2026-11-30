@@ -317,9 +317,14 @@ inline Matrix transpose(const Matrix& a) {
 
 namespace detail {
 
+struct SummaPanels {
+    std::vector<double> left, right;
+};
+
 // Each process row and column receives a panel for the current K block.
 template<class Multiply>
-void summa(const Matrix& a, const Matrix& b, Matrix& c, double beta, const Multiply& multiply) {
+void summa(const Matrix& a, const Matrix& b, Matrix& c, double beta,
+           SummaPanels& panels, const Multiply& multiply) {
     const auto& grid = a.layout();
     if (&grid != &b.layout() || &grid != &c.layout() || a.cols() != b.rows() ||
         a.rows() != c.rows() || b.cols() != c.cols() || &a == &c || &b == &c)
@@ -334,7 +339,11 @@ void summa(const Matrix& a, const Matrix& b, Matrix& c, double beta, const Multi
 
     const std::size_t width = grid.block();
     const std::size_t capacity = std::min(width, a.cols());
-    std::vector<double> left(m * capacity), right(capacity * n);
+    auto& left = panels.left;
+    auto& right = panels.right;
+    const auto left_size = m * capacity, right_size = capacity * n;
+    if (left.size() < left_size) left.resize(left_size);
+    if (right.size() < right_size) right.resize(right_size);
     for (std::size_t k0 = 0; k0 < a.cols(); k0 += width) {
         const std::size_t block = k0 / width;
         const std::size_t k = std::min(width, a.cols() - k0);
@@ -367,6 +376,7 @@ public:
     }
 
     GPU_Backend::Queue queue() const { return queue_; }
+    SummaPanels& host_panels() { return panels_; }
 
     double* reserve(std::size_t count) {
         if (count > capacity_) {
@@ -385,6 +395,7 @@ private:
     GPU_Backend::Queue queue_;
     double* storage_ = nullptr;
     std::size_t capacity_ = 0;
+    SummaPanels panels_;
 };
 
 class GPUSummaProduct {
@@ -431,7 +442,7 @@ private:
 inline void gemm_gpu(const Matrix& a, const Matrix& b, Matrix& c, GPUSummaWorkspace& workspace, double beta) {
     GPUSummaProduct product(workspace, c);
     std::exception_ptr error;
-    summa(a, b, c, beta,
+    summa(a, b, c, beta, workspace.host_panels(),
                   [&](const double* left, const double* right, int m, int n, int k, double scale) {
         if (error) return;
         try {
@@ -460,7 +471,8 @@ inline void gemm_gpu(const Matrix& a, const Matrix& b, Matrix& c, GPUSummaWorksp
 } // namespace detail
 
 inline void gemm(const Matrix& a, const Matrix& b, Matrix& c, double beta = 0.0) {
-    detail::summa(a, b, c, beta,
+    detail::SummaPanels panels;
+    detail::summa(a, b, c, beta, panels,
                   [&](const double* left, const double* right, int m, int n, int k, double scale) {
         Blas_Interface::gemm('N', 'N', m, n, k, 1.0, left, k, right, n, scale, c.data(), n);
     });
