@@ -101,14 +101,20 @@ private:
 
 class GPUProducts {
 public:
-    explicit GPUProducts(MPI_Comm comm) : context(comm), summa_workspace(context.queue()) {}
+    explicit GPUProducts(MPI_Comm comm) : context(comm) {}
 
     void gemm_block_cyclic(const BlockCyclic::Matrix& a, const BlockCyclic::Matrix& b,
                            BlockCyclic::Matrix& c) {
-        BlockCyclic::detail::gemm_gpu(a, b, c, summa_workspace, 0.0);
+        if (!summa_workspace) summa_workspace.emplace(context.queue());
+        BlockCyclic::detail::gemm_gpu(a, b, c, *summa_workspace, 0.0);
     }
 
     void release_atom_pair_workspace() { atom_pair_batches.reset(); }
+
+    void release_workspace() {
+        atom_pair_batches.reset();
+        summa_workspace.reset();
+    }
 
     void run(const std::vector<GemmJob>& jobs, bool ta, bool tb, MPI_Comm comm) {
         std::exception_ptr error;
@@ -128,7 +134,7 @@ public:
 
 private:
     GPU_Backend::Context context;
-    BlockCyclic::detail::GPUSummaWorkspace summa_workspace;
+    std::optional<BlockCyclic::detail::GPUSummaWorkspace> summa_workspace;
     std::optional<GPUAtomPairBatches> atom_pair_batches;
 };
 #endif
@@ -167,6 +173,11 @@ public:
     void release_atom_pair_workspace() {
 #if defined(__GPU_RI) && defined(__DDLA_RI)
         if (gpu_products) gpu_products->release_atom_pair_workspace();
+#endif
+    }
+    void release_gpu_workspace() {
+#if defined(__GPU_RI) && defined(__DDLA_RI)
+        if (gpu_products) gpu_products->release_workspace();
 #endif
     }
     // Outer matrix indices are atom IDs with an arbitrary local basis width.

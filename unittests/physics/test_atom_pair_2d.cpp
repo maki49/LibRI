@@ -261,6 +261,28 @@ void run(int rank, int tasks, bool gpu) {
         rpa.set_Gs_neg(gn.local,threshold,"negative");
         rpa.cal_chi0s({"orbitals","positive","negative"});
         compare(label,rpa.chi0s,chi,rank,tasks);
+        if (gpu && check_missing) {
+            auto copy = rpa;
+            if (rank == 0) copy.free_Cs("orbitals");
+            auto replacement = c.local;
+            for (auto& row : replacement)
+                for (auto& entry : row.second) {
+                    entry.second = entry.second.copy();
+                    *entry.second.data *= 2.0;
+                }
+            copy.set_Cs(replacement, 2 * threshold, "orbitals");
+            copy.cal_chi0s({"orbitals","positive","negative"});
+            auto expected = chi;
+            for (auto& entry : expected) {
+                entry.second = entry.second.copy();
+                *entry.second.data *= 4.0;
+            }
+            const std::string reload_label = std::string(label) + "_coefficients_reloaded";
+            compare(reload_label.c_str(),copy.chi0s,expected,rank,tasks);
+            rpa.cal_chi0s({"orbitals","positive","negative"});
+            const std::string original_label = std::string(label) + "_original_coefficients";
+            compare(original_label.c_str(),rpa.chi0s,chi,rank,tasks);
+        }
         rpa.set_Gs_neg({},0,"negative");
         rpa.cal_chi0s({"orbitals","positive","negative"});
         int empty = rpa.chi0s.empty();

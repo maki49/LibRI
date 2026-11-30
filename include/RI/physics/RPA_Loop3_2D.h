@@ -1,6 +1,7 @@
 #pragma once
 #include "RPA_AtomPair.h"
 #include "Loop3_2D.h"
+#include <memory>
 
 namespace RI {
 // Real Gamma RPA adapter. Select the basis with use_atom_pairs and call
@@ -9,6 +10,17 @@ class RPA_Loop3_2D : public RPA_AtomPair {
     using Base=RPA_AtomPair;
     int edge_=0;
     bool gpu_requested_ = false;
+
+    struct GPUSolver {
+        GPUSolver(std::shared_ptr<const Pair2D_Grid> owner_grid,
+                  const Loop3::Dims& dims, int edge)
+            : grid(std::move(owner_grid)), contractions(*grid, dims, dims, edge, true) {}
+        // Keep the grid alive while any adapter uses this solver.
+        std::shared_ptr<const Pair2D_Grid> grid;
+        Loop3::Contractions contractions;
+    };
+    std::shared_ptr<GPUSolver> gpu_solver_;
+
 public:
     void use_gpu(bool enabled = true) {
         if (flag_finish.stru) throw std::logic_error("Select the chi0 backend before set_parallel");
@@ -24,7 +36,16 @@ public:
         const bool gamma = period == Cell{1,1,1} && !ao_.empty();
         const int mode = gpu_requested_ && !gamma ? -1 : edge_;
         Loop3::detail::validate_options(comm, mode, gpu_requested_);
+        gpu_solver_.reset();
         Base::set_parallel(comm, positions, lattice, period);
+        if (gpu_requested_) {
+            const Loop3::Dims dims{aux_, ao_, ao_};
+            gpu_solver_ = std::make_shared<GPUSolver>(grid_, dims, edge_);
+        }
+    }
+    void free_Cs(const std::string& suffix = "") {
+        Base::free_Cs(suffix);
+        if (gpu_solver_) gpu_solver_->contractions.release_gpu_workspace();
     }
     void cal_chi0s(const std::array<std::string,3>& suffix={"","",""}) {
         if (!grid_) return Base::cal_chi0s(suffix);
@@ -35,6 +56,10 @@ public:
         MPI_Allreduce(MPI_IN_PLACE, &present, 1, MPI_INT, MPI_MIN, grid_->comm());
         if (!present)
             throw std::invalid_argument("Missing C or signed G for Loop3 chi0");
+        if (gpu_solver_ && gpu_solver_->grid == grid_) {
+            chi0s = native_output(gpu_solver_->contractions.chi0(c->second, positive->second, negative->second));
+            return;
+        }
         const Loop3::Dims dims{aux_, ao_, ao_};
         Loop3::Contractions solver(*grid_, dims, dims, edge_, gpu_requested_);
         chi0s = native_output(solver.chi0(c->second, positive->second, negative->second));

@@ -163,6 +163,8 @@ public:
         products.set_layout(layout.get());
         if (gpu) products.enable_gpu();
     }
+    void release_gpu_workspace() { products.release_gpu_workspace(); }
+
     // Reuse C * G for the direct and crossed terms of each signed pass.
     Map chi0(const Map& c, const Map& positive, const Map& negative) {
         if (left != right || left[1] != left[2])
