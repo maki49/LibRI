@@ -45,6 +45,12 @@ backend on all ranks of the communicator.
 - For GW, include `<RI/physics/GW_Loop3_2D.h>` and use
   `RI::GW_BlockCyclic`. Call `use_atom_pairs(ao, aux)` or
   `use_dense_blocks(ao, aux, block_width)` before `set_parallel()`.
+  At setup, both GW layouts use the AO and auxiliary sizes to balance the
+  W-weighted contractions. They keep the original order unless the estimated
+  maximum rank work decreases and the estimated peak W, X and H payloads
+  are each no larger. Physical atom IDs and output owners are preserved.
+  Call `use_basis_reordering(false)` before `set_parallel()` for the original
+  ordering. After setup, `uses_reordered_pairs()` reports the selection.
   Then set C, W and G and call `cal_Sigmas()`.
 - For RPA, include `<RI/physics/RPA_Loop3_2D.h>` and use
   `RI::RPA_Loop3_2D`. Call `use_atom_pairs(ao, aux)` and

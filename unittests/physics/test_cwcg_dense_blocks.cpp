@@ -162,6 +162,41 @@ void expect_invalid(MPI_Comm comm, const char* label, Call&& call) {
     if (!rejected) throw std::runtime_error(std::string(label)+" was not rejected collectively");
 }
 
+// Dense mixed species can concentrate the heavy pairs on a single physical owner.
+void check_reordering(MPI_Comm comm) {
+    using RI::Pair2D::detail::cwcg_atom_order;
+    const RI::Pair2D_Grid::Atoms ids{2,5,9,17,25,30,42,55};
+    Solver::Basis n,m;
+    std::map<int,Solver::Position> positions;
+    for (std::size_t i=0; i<ids.size(); ++i) {
+        n[ids[i]]=13;
+        m[ids[i]]= i%2 ? 13 : 61;
+        positions[ids[i]]={double(i),0,0};
+    }
+    const auto order = cwcg_atom_order(ids,2,2,n,m);
+    for (int parity=0; parity<2; ++parity) {
+        int heavy=0;
+        for (std::size_t i=parity; i<order.size(); i+=2) heavy += m.at(order[i])==61;
+        if (heavy!=2) throw std::runtime_error("Uneven mixed-basis assignment");
+    }
+    const RI::Pair2D_Grid::Atoms two{2,5};
+    if (cwcg_atom_order(two,2,2,n,m)!=two || cwcg_atom_order(ids,2,2,n,n)!=ids)
+        throw std::runtime_error("Reordered a uniform or two-atom basis");
+    int size;
+    MPI_Comm_size(comm,&size);
+    const std::array<Solver::Position,3> lattice{{{1,0,0},{0,1,0},{0,0,1}}};
+    for (bool enabled : {true,false}) {
+        Solver solver;
+        solver.use_dense_blocks(n,m,3);
+        solver.use_basis_reordering(enabled);
+        solver.set_parallel(comm,positions,lattice,{1,1,1});
+        if ((!enabled || size==1) && solver.uses_reordered_pairs())
+            throw std::runtime_error("Unexpected reordering");
+        if (enabled && (size==4 || size==6) && !solver.uses_reordered_pairs())
+            throw std::runtime_error("Mixed basis did not select reordering");
+    }
+}
+
 void selection(MPI_Comm comm) {
     int rank, tasks;
     MPI_Comm_rank(comm,&rank);
@@ -172,6 +207,10 @@ void selection(MPI_Comm comm) {
         expect_invalid(comm,"Invalid block size",[&] { set_parallel(bad,comm,{1,1,1}); });
     }
     if (tasks > 1) {
+        Solver conflicting;
+        conflicting.use_basis_reordering(rank==0);
+        conflicting.use_atom_pairs(ao,aux);
+        expect_invalid(comm,"Conflicting reorder settings",[&] { set_parallel(conflicting,comm,{1,1,1}); });
         Solver bad;
         bad.use_dense_blocks(ao,aux,rank == 0 ? 1 : 3);
         expect_invalid(comm,"Inconsistent block sizes",[&] { set_parallel(bad,comm,{1,1,1}); });
@@ -202,6 +241,8 @@ void run(MPI_Comm comm, int block_size, bool gpu, bool atom_pairs) {
     if (atom_pairs) gw.use_atom_pairs(ao,aux);
     else gw.use_dense_blocks(ao,aux,block_size);
     set_parallel(gw,comm,{1,1,1});
+    if (tasks==4 && !gw.uses_reordered_pairs())
+        throw std::runtime_error("Numerical fixture did not exercise reordered ownership");
     gw.set_symmetry(false,{});
     if (gw.uses_dense_blocks() == atom_pairs)
         throw std::runtime_error("Requested CWCG backend was not selected");
@@ -269,6 +310,7 @@ int main(int argc, char** argv) {
     MPI_Comm_split(MPI_COMM_WORLD,0,tasks-1-rank,&comm);
     try {
         if (provided < MPI_THREAD_FUNNELED) throw std::runtime_error("MPI_THREAD_FUNNELED required");
+        check_reordering(comm);
         selection(comm);
         const std::string mode = argc == 2 ? argv[1] : "";
         if (argc > 2 || (argc == 2 && mode != "--gpu-pair" && mode != "--gpu-block"))

@@ -117,7 +117,7 @@ public:
         else {
             Block2D::contract_owned(*grid_, ao_, aux_, *axes_, *layout_, c->second, w->second, g->second, out);
         }
-        Sigmas = native_output(std::move(out));
+        Sigmas = gw_output(std::move(out));
     }
 
 private:

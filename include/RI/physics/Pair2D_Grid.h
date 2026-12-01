@@ -24,28 +24,30 @@ public:
     using Atoms = std::vector<int>;
     enum class Scope { Row, Column, RowShared, ColumnShared, Global, General };
 
+    enum class AtomOrder { ById, AsGiven };
+
     // Each atom may have an arbitrary integer ID. Distribution is cyclic over its ordinal.
-    Pair2D_Grid(MPI_Comm comm, const Atoms& atoms) : atoms_(atoms) {
+    Pair2D_Grid(MPI_Comm comm, const Atoms& atoms, AtomOrder order = AtomOrder::ById) : atoms_(atoms) {
         MPI_Comm_rank(comm, &rank_);
         MPI_Comm_size(comm, &size_);
         int dims[2]{};
         MPI_Dims_create(size_, 2, dims);
         nr_ = dims[0]; nc_ = dims[1];
         r_ = rank_ / nc_; c_ = rank_ % nc_;
-        std::sort(atoms_.begin(), atoms_.end());
+        if (order == AtomOrder::ById) std::sort(atoms_.begin(), atoms_.end());
         check_collective(comm, atoms_.size() > INT_MAX, "Pair2D atom count exceeds the supported MPI count");
         int root_count = static_cast<int>(atoms_.size());
         MPI_Bcast(&root_count, 1, MPI_INT, 0, comm);
         Atoms root_atoms(root_count);
         if (rank_ == 0) root_atoms = atoms_;
         MPI_Bcast(root_atoms.data(), root_count, MPI_INT, 0, comm);
-        check_collective(comm, atoms_ != root_atoms || std::adjacent_find(atoms_.begin(), atoms_.end()) != atoms_.end(),
-                         "Inconsistent or duplicate Pair2D atom identifiers");
         for (std::size_t i = 0; i < atoms_.size(); ++i) {
             index_.emplace(atoms_[i], i);
             if (static_cast<int>(i % nr_) == r_) rows_.push_back(atoms_[i]);
             if (static_cast<int>(i % nc_) == c_) cols_.push_back(atoms_[i]);
         }
+        check_collective(comm, atoms_ != root_atoms || index_.size() != atoms_.size(),
+                         "Inconsistent or duplicate Pair2D atom identifiers");
         MPI_Comm_dup(comm, &comm_); // isolate the ring packet tags from the caller
         MPI_Comm_split(comm_, r_, c_, &row_);
         MPI_Comm_split(comm_, c_, r_, &col_);
@@ -88,15 +90,20 @@ public:
             }
         }
         check_collective(comm_, invalid, "Invalid input atom, shape or duplicate in Pair2D redistribution");
-        std::vector<Refs> outgoing(size_);
-        for (const auto& e : local) outgoing[owner(e.first.first, e.first.second)].push_back(&e);
-        auto owned = exchange(comm_, outgoing);
+        auto owned = to_owners(local);
         for (auto it = owned.begin(); it != owned.end();) {
             const auto& t = it->second;
             if (t.norm(std::numeric_limits<double>::max()) > threshold) ++it;
             else it = owned.erase(it);
         }
         return owned;
+    }
+
+    // Route physical keys without another screen or a caller-side tensor copy.
+    Map to_owners(const Map& local) const {
+        std::vector<Refs> outgoing(size_);
+        for (const auto& e : local) outgoing[owner(e.first.first, e.first.second)].push_back(&e);
+        return exchange(comm_, outgoing);
     }
 
     // Row: local first-axis ownership, identical requests on each row. Column: the dual.
