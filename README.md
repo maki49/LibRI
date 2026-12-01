@@ -50,7 +50,7 @@ backend on all ranks of the communicator.
   maximum rank work decreases and the estimated peak W, X and H payloads
   are each no larger. Physical atom IDs and output owners are preserved.
   Call `use_basis_reordering(false)` before `set_parallel()` for the original
-  ordering. After setup, `uses_reordered_pairs()` reports the selection.
+  ordering. After setup, `uses_reordered_atoms()` reports the selection.
   Then set C, W and G and call `cal_Sigmas()`.
 - For RPA, include `<RI/physics/RPA_Loop3_2D.h>` and use
   `RI::RPA_Loop3_2D`. Call `use_atom_pairs(ao, aux)` and

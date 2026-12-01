@@ -164,7 +164,7 @@ void expect_invalid(MPI_Comm comm, const char* label, Call&& call) {
 
 // Dense mixed species can concentrate the heavy pairs on a single physical owner.
 void check_reordering(MPI_Comm comm) {
-    using RI::Pair2D::detail::cwcg_atom_order;
+    using RI::Pair2D::detail::basis_atom_order;
     const RI::Pair2D_Grid::Atoms ids{2,5,9,17,25,30,42,55};
     Solver::Basis n,m;
     std::map<int,Solver::Position> positions;
@@ -173,14 +173,14 @@ void check_reordering(MPI_Comm comm) {
         m[ids[i]]= i%2 ? 13 : 61;
         positions[ids[i]]={double(i),0,0};
     }
-    const auto order = cwcg_atom_order(ids,2,2,n,m);
+    const auto order = basis_atom_order(ids,2,2,n,m);
     for (int parity=0; parity<2; ++parity) {
         int heavy=0;
         for (std::size_t i=parity; i<order.size(); i+=2) heavy += m.at(order[i])==61;
         if (heavy!=2) throw std::runtime_error("Uneven mixed-basis assignment");
     }
     const RI::Pair2D_Grid::Atoms two{2,5};
-    if (cwcg_atom_order(two,2,2,n,m)!=two || cwcg_atom_order(ids,2,2,n,n)!=ids)
+    if (basis_atom_order(two,2,2,n,m)!=two || basis_atom_order(ids,2,2,n,n)!=ids)
         throw std::runtime_error("Reordered a uniform or two-atom basis");
     int size;
     MPI_Comm_size(comm,&size);
@@ -190,9 +190,9 @@ void check_reordering(MPI_Comm comm) {
         solver.use_dense_blocks(n,m,3);
         solver.use_basis_reordering(enabled);
         solver.set_parallel(comm,positions,lattice,{1,1,1});
-        if ((!enabled || size==1) && solver.uses_reordered_pairs())
+        if ((!enabled || size==1) && solver.uses_reordered_atoms())
             throw std::runtime_error("Unexpected reordering");
-        if (enabled && (size==4 || size==6) && !solver.uses_reordered_pairs())
+        if (enabled && (size==4 || size==6) && !solver.uses_reordered_atoms())
             throw std::runtime_error("Mixed basis did not select reordering");
     }
 }
@@ -241,7 +241,7 @@ void run(MPI_Comm comm, int block_size, bool gpu, bool atom_pairs) {
     if (atom_pairs) gw.use_atom_pairs(ao,aux);
     else gw.use_dense_blocks(ao,aux,block_size);
     set_parallel(gw,comm,{1,1,1});
-    if (tasks==4 && !gw.uses_reordered_pairs())
+    if (tasks==4 && !gw.uses_reordered_atoms())
         throw std::runtime_error("Numerical fixture did not exercise reordered ownership");
     gw.set_symmetry(false,{});
     if (gw.uses_dense_blocks() == atom_pairs)
